@@ -15,6 +15,7 @@
 #include <array>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "../hatilvgl/tiles_lvgl.h"
@@ -203,7 +204,7 @@ static std::string buildFolderButtonHtml(const FolderMeta& m) {
 }
 
 // Helper: add one type-specific field group div.
-static void addTypeFields(std::string& h, const std::string& tid,
+static void addTypeFields(PsramString& h, const std::string& tid,
                           const std::string& group, const std::string& inner) {
   h += "<div id=\"" + tid + "_" + group + "_fields\" class=\"type-fields\">" +
        inner + "</div>";
@@ -218,12 +219,12 @@ static std::string entitySelect(const std::string& id) {
 
 // Forward declaration (definition follows later, after
 // GridTileData/readTileGrid).
-static std::string buildTileGridHtml(const std::string& tid, int folder_id);
+static PsramString buildTileGridHtml(const std::string& tid, int folder_id);
 
 // Build the complete tab content HTML for one folder, including the tile-editor
 // wrapper and the full tile-settings panel with all type-specific form fields.
 // This is the equivalent of the HomeTiles appendTileTabHTML function.
-static std::string buildFolderTabHtml(const FolderMeta& m) {
+static PsramString buildFolderTabHtml(const FolderMeta& m) {
   const std::string tid = "folder" + std::to_string(m.id);
   const std::string label =
       m.name.empty()
@@ -235,7 +236,7 @@ static std::string buildFolderTabHtml(const FolderMeta& m) {
   else if (icon.rfind("mdi-", 0) == 0)
     icon = icon.substr(4);
 
-  std::string h;
+  PsramString h;
   // ── outer tab div ────────────────────────────────────────────────────────
   h += "<div id=\"tab-tiles-" + tid + "\" class=\"tab-content tile-tab\"";
   h += " data-tab-id=\"" + tid + "\"";
@@ -693,9 +694,9 @@ static std::vector<GridTileData> readTileGrid(int folder_id) {
 
 // Build the 35 tile placeholder divs for the tile-grid.
 // Each tile gets an onclick that triggers selectTile() in admin.js.
-static std::string buildTileGridHtml(const std::string& tid, int folder_id) {
+static PsramString buildTileGridHtml(const std::string& tid, int folder_id) {
   const auto tiles = readTileGrid(folder_id);
-  std::string h;
+  PsramString h;
   h += "<div class=\"tile-grid\">";
 
   for (int i = 0; i < (int)tiles.size(); i++) {
@@ -800,7 +801,7 @@ void TilesHandler::handleRequest(AsyncWebServerRequest* request) {
     // Keep the initial response small; other folders are loaded on demand by
     // ensureFolderTabUi() when their navigation button is selected.
     if (m.id == folders.front().id) {
-      const std::string tab = buildFolderTabHtml(m);
+      const PsramString tab = buildFolderTabHtml(m);
       tab_divs.append(tab.data(), tab.size());
     }
   }
@@ -1833,10 +1834,10 @@ PsramString ApiFolderHandler::buildFolderTabJson(
   const std::string tab_id = "folder" + std::to_string(folder_id);
 
   const std::string button_html = buildFolderButtonHtml(m);
-  const std::string tab_html = buildFolderTabHtml(m);
+  const PsramString tab_html = buildFolderTabHtml(m);
 
   // Escape double-quotes inside HTML strings for JSON embedding.
-  auto jsonEsc = [](const std::string& s) {
+  auto jsonEsc = [](std::string_view s) {
     PsramString out;
     out.reserve(s.size() + 32);
     for (char c : s) {

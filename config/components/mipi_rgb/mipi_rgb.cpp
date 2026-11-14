@@ -130,6 +130,24 @@ void MipiRgb::setup() {
   this->common_setup_();
 }
 
+#ifdef USE_ESP32_VARIANT_ESP32S3
+void MipiRgb::restart_scanout() {
+  if (this->is_failed() || this->handle_ == nullptr) {
+    ESP_LOGW(TAG, "Cannot resync LCD: panel is not ready");
+    return;
+  }
+  if (is_display_update_blocked())
+    return;
+  // ESP-IDF schedules the DMA restart at the next VSYNC, without clearing pixels.
+  const esp_err_t err = esp_lcd_rgb_panel_restart(this->handle_);
+  if (err != ESP_OK) {
+    ESP_LOGE(TAG, "LCD scanout resync failed: %s", esp_err_to_name(err));
+    return;
+  }
+  ESP_LOGD(TAG, "LCD scanout resync scheduled");
+}
+#endif
+
 void MipiRgb::common_setup_() {
   this->vsync_semaphore_ = xSemaphoreCreateBinary();
   if (this->vsync_semaphore_ == nullptr) {
@@ -138,9 +156,7 @@ void MipiRgb::common_setup_() {
   }
   esp_lcd_rgb_panel_config_t config{};
   config.flags.fb_in_psram = 1;
-  // Keep the framebuffer in PSRAM, but avoid bounce-buffer copies. On the
-  // Waveshare 800x480 panel, bounce-buffer mode causes visible flicker.
-  config.bounce_buffer_size_px = 0;
+  config.bounce_buffer_size_px = this->bounce_buffer_size_px_;
   config.num_fbs = 1;
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 3, 0)
   config.dma_burst_size = 64;
@@ -416,6 +432,7 @@ void MipiRgb::dump_config() {
                 "\n  VSync Front Porch: %u"
                 "\n  Invert Colors: %s"
                 "\n  Pixel Clock: %uMHz"
+                "\n  Bounce Buffer: %zu pixels"
                 "\n  Reset Pin: %s"
                 "\n  DE Pin: %s"
                 "\n  PCLK Pin: %s"
@@ -424,7 +441,8 @@ void MipiRgb::dump_config() {
                 this->model_, this->width_, this->height_, this->rotation_, YESNO(this->pclk_inverted_),
                 this->hsync_pulse_width_, this->hsync_back_porch_, this->hsync_front_porch_, this->vsync_pulse_width_,
                 this->vsync_back_porch_, this->vsync_front_porch_, YESNO(this->invert_colors_),
-                (unsigned) (this->pclk_frequency_ / 1000000), get_pin_name(this->reset_pin_, reset_buf),
+                (unsigned) (this->pclk_frequency_ / 1000000), this->bounce_buffer_size_px_,
+                get_pin_name(this->reset_pin_, reset_buf),
                 get_pin_name(this->de_pin_, de_buf), get_pin_name(this->pclk_pin_, pclk_buf),
                 get_pin_name(this->hsync_pin_, hsync_buf), get_pin_name(this->vsync_pin_, vsync_buf));
 

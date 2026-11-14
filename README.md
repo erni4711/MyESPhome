@@ -64,6 +64,44 @@ From the `config/` directory:
 esphome compile 7i-sample.yaml
 ```
 
+### ESP32-S3 RGB display alignment
+
+The 800x480 ESP32-S3-Touch-LCD-7 uses a single PSRAM framebuffer at 12 MHz,
+reduced from 14 MHz to leave bandwidth headroom for LVGL and admin file reads.
+`CONFIG_SPIRAM_XIP_FROM_PSRAM` moves firmware code and read-only assets into
+PSRAM at boot to reduce competing flash accesses when serving the admin UI.
+This reserves approximately 2.5 MB of the board's 8 MB PSRAM for code/assets.
+Flash/PSRAM bandwidth contention can starve RGB DMA and leave the physical
+image shifted or wrapped, even while the screenshot remains correct.
+The board uses `bounce_buffer_lines: 10`: two 16,000-byte SRAM buffers isolate
+RGB DMA from direct PSRAM access. The cache is configured for 64 KB with
+64-byte lines to improve refill throughput. PSRAM XiP keeps the cache available
+during flash writes, which is important for bounce-buffer operation.
+The admin folder/grid HTML builders also use PSRAM-backed strings to preserve
+internal RAM for these buffers and networking.
+ESP-IDF detects missed bounce-buffer transfers and resynchronizes at VSYNC
+when needed instead of unconditionally restarting every second/frame.
+
+The diagnostic **LCD Resync** button requests the same recovery without
+rebooting or clearing the framebuffer; it is skipped while the display update
+gate is active (for example, during OTA). Every-frame
+`CONFIG_LCD_RGB_RESTART_IN_VSYNC` remains disabled to avoid refresh artifacts.
+Bounce buffers previously caused flicker without the PSRAM XiP/cache settings.
+With the combined configuration, physical testing of admin-page reloads no
+longer showed scrolling; a brief vertical flicker remains when changing display
+pages. Testing twenty-line buffers reduced the jump but subsequent testing
+encountered color cycling and watchdog resets, so retain ten-line buffers at
+12 MHz rather than treating larger buffers or lower clocks as a verified fix.
+Other RGB boards retain the default `bounce_buffer_lines: 0`. A nonzero value
+must divide the display height exactly.
+
+After flashing, compare the physical display with a screenshot during Home
+Assistant state bursts and local file operations, and after idle/wake and OTA.
+Specifically reload `/admin/tiles` with an empty browser cache and check the
+physical panel during the entire load. If artifacts remain, record their
+trigger and whether the diagnostic resync button restores alignment; do not
+change the vendor panel porch timings to compensate for DMA starvation.
+
 ### Flashing via USB (serial)
 ```bash
 esphome run 7i-sample.yaml
