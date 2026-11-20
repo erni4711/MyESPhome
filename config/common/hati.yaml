@@ -6,6 +6,8 @@ hatilvgl:
   # home_assistant_token: !secret ha_long_lived_token
   backlight: display_backlight
   screen_timeout: display_timeout
+  # Optional sensor providing the battery percentage shown by HATi.
+  battery_sensor: battery_percent
 
 
 hatiadmin:

@@ -9,6 +9,7 @@
 #include "esphome/components/light/light_state.h"
 #include "esphome/components/number/number.h"
 #include "esphome/components/select/select.h"
+#include "esphome/components/sensor/sensor.h"
 
 namespace web_admin_local {
 
@@ -54,6 +55,10 @@ class HATiLvglComponent : public esphome::Component {
 
   void set_screen_timeout(esphome::number::Number *timeout) {
     timeout_ = timeout;
+  }
+
+  void set_battery_sensor(esphome::sensor::Sensor *sensor) {
+    sensor->add_on_state_callback(hatilvgl_set_battery_level);
   }
 
   void set_folder_select(HATiFolderSelect *folder_select) {

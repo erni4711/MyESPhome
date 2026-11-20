@@ -14,6 +14,26 @@ Waveshare panel.
 - A configured `config\secrets.yaml`.
 - Either a USB connection to the panel or its IP address for OTA flashing.
 
+## Matter and Zigbee connectivity checks
+
+The P4 configuration uses the ESP32-C6 through ESPHome's `esp32_hosted`
+connection for Wi-Fi and Bluetooth. This does not make the panel a Zigbee
+coordinator, Matter controller, or Thread border router. Use the existing
+Home Assistant infrastructure to commission devices:
+
+- **Matter over Wi-Fi:** commission a test device through Home Assistant's
+  Matter integration and confirm that it is online and its entity state
+  updates.
+- **Matter over Thread:** use a separately configured Thread border router
+  and commission the device through Home Assistant.
+- **Zigbee:** pair a test device through an existing Home Assistant Zigbee
+  coordinator, using ZHA or Zigbee2MQTT.
+
+After each check, confirm that the P4 panel remains online and that the weather
+popup still opens and renders. Matter and Zigbee provide device connectivity;
+they do not directly supply the popup's forecast. Use the configured weather
+source for forecast data.
+
 ## Validate the configuration
 
 From the repository root:

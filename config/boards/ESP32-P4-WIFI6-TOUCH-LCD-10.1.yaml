@@ -165,14 +165,23 @@ esp32_hosted:
   active_high: true
 
 # Firmware update for esp32_hosted ESP32-C6
+# update:
+#   - platform: esp32_hosted
+#     name: ESP32 C6 Hosted Firmware
+#     id: c6_hosted_update
+#     icon: mdi:chip
+#     type: http
+#     source: https://esphome.github.io/esp-hosted-firmware/manifest/esp32c6.json
+#     update_interval: 6h
+
 update:
   - platform: esp32_hosted
-    name: ESP32 C6 Hosted Firmware
+    type: embedded
     id: c6_hosted_update
-    icon: mdi:chip
-    type: http
-    source: https://esphome.github.io/esp-hosted-firmware/manifest/esp32c6.json
-    update_interval: 6h
+    name: ESP32 C6 Hosted Firmware
+    path: firmware/esp32c6_hosted.bin
+    sha256: 0ec2d27db910051ad11ad5e26703af1544b7ac16fee1401f763e92907dce96c1
+
 
 button:
   - platform: template
@@ -649,10 +658,6 @@ sensor:
     state_class: measurement
     accuracy_decimals: 0
     update_interval: 30s
-    on_value:
-      then:
-        - lambda: |-
-            web_admin_local::hatilvgl_set_battery_level(x);
     lambda: |-
       const float voltage = id(battery_voltage).state;
       if (isnan(voltage)) return NAN;
