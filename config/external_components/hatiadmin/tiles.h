@@ -58,4 +58,13 @@ class EntityOptionsHandler : public AsyncWebHandler {
   WebAdminLocal *owner_;
 };
 
+class MediaBrowserHandler : public AsyncWebHandler {
+ public:
+  explicit MediaBrowserHandler(const std::string &base) : base_(base) {}
+  bool canHandle(AsyncWebServerRequest *request) const override;
+  void handleRequest(AsyncWebServerRequest *request) override;
+ private:
+  std::string base_;
+};
+
 } // namespace web_admin_local

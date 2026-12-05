@@ -23,13 +23,13 @@ inline constexpr size_t kAdminCssSourceSize = 77372;
 inline constexpr size_t kAdminCssGzipSize = 13791;
 
 inline constexpr char kAdminJsPath[] =
-    "/admin/assets/admin.a023fd7131e0.js";
+    "/admin/assets/admin.a3d170abfa69.js";
 inline constexpr char kAdminJsEtag[] =
-    "\"52344ad9b39463e0ab8c437c2e5076e0c48a093cf179081527d3aa8f1061e9ae\"";
+    "\"b314a78be40c131f363c59df03fb954cd006224326cba77252152a2e3c0336a5\"";
 inline constexpr char kAdminJsContentType[] =
     "application/javascript; charset=utf-8";
-inline constexpr size_t kAdminJsSourceSize = 451722;
-inline constexpr size_t kAdminJsGzipSize = 88413;
+inline constexpr size_t kAdminJsSourceSize = 461266;
+inline constexpr size_t kAdminJsGzipSize = 90201;
 
 }  // namespace web_admin_assets_generated
 #endif  // WEB_ADMIN_ASSETS_META_H

@@ -1,4 +1,5 @@
 #include "tiles.h"
+#include "../hatilvgl/gallery_media.h"
 
 #include <ArduinoJson.h>
 #include <esp_http_client.h>
@@ -47,6 +48,7 @@ static void normalize_tile_entity(JsonObject tile, bool prefer_legacy = false) {
     case 18: field = "camera_entity"; break;
     case 19: field = "cover_entity"; break;
     case 21: field = "wled_entity"; break;
+    case 22: field = "gallery_entity"; break;
     default: break;
   }
   if (prefer_legacy && tile[field].is<const char*>()) {
@@ -64,7 +66,7 @@ static void remove_legacy_entity_fields(JsonObject tile) {
   static const char* fields[] = {
       "sensor_entity", "switch_entity", "weather_entity",
       "energy_entity", "media_entity", "climate_entity",
-      "cover_entity", "camera_entity", "wled_entity"};
+      "cover_entity", "camera_entity", "wled_entity", "gallery_entity"};
   for (const char* field : fields) tile.remove(field);
 }
 
@@ -281,6 +283,7 @@ static PsramString buildFolderTabHtml(const FolderMeta& m) {
   h += "<option value=\"19\">Cover / Blind</option>";
   h += "<option value=\"20\">Darts</option>";
   h += "<option value=\"21\">WLED</option>";
+  h += "<option value=\"22\">Gallery</option>";
   h += "</select>";
   h += "<p class=\"hint hidden\" id=\"" + tid +
        "_tile_type_hint\">Type locked</p>";
@@ -594,6 +597,35 @@ static PsramString buildFolderTabHtml(const FolderMeta& m) {
     addTypeFields(h, tid, "wled", inner);
   }
 
+  // ── Gallery fields (type 22) ─────────────────────────────────────────────
+  {
+    std::string inner;
+    inner += "<label>Image Source</label>";
+    inner += "<select id=\"" + tid +
+             "_gallery_source\" onchange=\"if(window.updateGallerySourceFields)"
+             "updateGallerySourceFields('" + tid + "')\">"
+             "<option value=\"0\">SD card folder</option>"
+             "<option value=\"1\">Home Assistant image entity</option>"
+             "<option value=\"2\">Home Assistant Media Browser folder</option>"
+             "</select>";
+    inner += "<label>SD Folder (relative to SD root)</label>"
+             "<input type=\"text\" id=\"" + tid +
+             "_gallery_path\" placeholder=\"gallery\">";
+    inner += "<label>Image Entity</label>" +
+             entitySelect(tid + "_gallery_entity");
+    inner += "<div id=\"" + tid + "_gallery_media_controls\">"
+             "<label>Media Browser Folder (includes subfolders)</label>"
+             "<input type=\"text\" id=\"" + tid +
+             "_gallery_media_folder\" readonly>"
+             "<button type=\"button\" onclick=\"openGalleryMediaBrowser('" +
+             tid + "')\">Browse...</button>"
+             "<div id=\"" + tid + "_gallery_media_browser\"></div></div>";
+    inner += "<label>Interval (seconds)</label>"
+             "<input type=\"number\" id=\"" + tid +
+             "_gallery_interval\" min=\"1\" max=\"86400\" value=\"10\">";
+    addTypeFields(h, tid, "gallery", inner);
+  }
+
   h += "</div>";  // tile-settings-body
 
   // Action buttons
@@ -884,6 +916,10 @@ void TilesHandler::handleRequest(AsyncWebServerRequest* request) {
       ","
       "'21':{label:'WLED',fields:'wled',"
       "load:'loadWledFields',save:'saveWledFields',reset:'resetWledFields'}"
+      ","
+      "'22':{label:'Gallery',fields:'gallery',"
+      "load:'loadGalleryFields',save:'saveGalleryFields',reset:'"
+      "resetGalleryFields',onSelect:'updateGallerySourceFields'}"
       "};"
       "</script>";
 
@@ -1045,6 +1081,7 @@ void TilesHandler::handleRequest(AsyncWebServerRequest* request) {
       "['wled_entity',data.wled_entity||data.entity_id||data.sensor_entity],"
       "['wled_preset_entity',data.wled_preset_entity],"
       "['wled_restart_entity',data.wled_restart_entity],"
+      "['gallery_entity',data.gallery_entity||data.entity_id||data.sensor_entity],"
       "['scene_alias',data.scene_alias]"
       "];"
       "emap.forEach(function(p){"
@@ -1067,6 +1104,11 @@ void TilesHandler::handleRequest(AsyncWebServerRequest* request) {
       "appendChild(o);}"
       "sel.value=p[1];"
       "});"
+      // Gallery non-entity fields
+      "var gs=g('gallery_source');if(gs)gs.value=String(data.gallery_source||0);"
+      "var gp=g('gallery_path');if(gp)gp.value=data.gallery_path||'';"
+      "var gm=g('gallery_media_folder');if(gm)gm.value=data.gallery_media_folder||'';"
+      "var gi=g('gallery_interval');if(gi)gi.value=String(data.gallery_interval||10);"
       "};"
       // Patch applyTileDataToEditor for configuredValue fix (if admin.js IS
       // accessible)
@@ -1090,6 +1132,7 @@ void TilesHandler::handleRequest(AsyncWebServerRequest* request) {
       "[tab+'_wled_entity',data.wled_entity||data.entity_id||data.sensor_entity],"
       "[tab+'_wled_preset_entity',data.wled_preset_entity],"
       "[tab+'_wled_restart_entity',data.wled_restart_entity],"
+      "[tab+'_gallery_entity',data.gallery_entity||data.entity_id||data.sensor_entity],"
       "[tab+'_scene_alias',data.scene_alias]"
       "].forEach(function(pair){"
       "if(!pair[1])return;"
@@ -1218,6 +1261,7 @@ void TilesHandler::handleRequest(AsyncWebServerRequest* request) {
       "'switch_entity','switch_style','navigate_target','scene_alias',"
       "'weather_entity','energy_entity','media_entity','climate_entity',"
       "'cover_entity','camera_entity','animation_file','animation_fps',"
+      "'gallery_entity','gallery_source','gallery_path','gallery_media_folder','gallery_interval',"
       "'clock_show_time','clock_show_date','clock_time_format','clock_date_"
       "format',"
       "'text_value'].forEach(function(f){"
@@ -1323,6 +1367,62 @@ void TilesHandler::handleRequest(AsyncWebServerRequest* request) {
 
 // ApiTilesHandler implementation with JSON-backed storage
 ApiTilesHandler::ApiTilesHandler(const std::string& base) : base_(base) {}
+
+bool MediaBrowserHandler::canHandle(AsyncWebServerRequest *request) const {
+  return request->method() == HTTP_GET &&
+         request_url(request) == base_ + "/media_browser";
+}
+
+void MediaBrowserHandler::handleRequest(AsyncWebServerRequest *request) {
+  if (request->hasArg("browse")) {
+    const uint32_t token = gallery_media_request(request->arg("browse"), false, true);
+    if (token == 0) {
+      request->send(503, "application/json",
+                    "{\"error\":\"Unable to queue media browser request\"}");
+      return;
+    }
+    const std::string body = "{\"token\":" + std::to_string(token) + "}";
+    request->send(200, "application/json", body.c_str());
+    return;
+  }
+  if (!request->hasArg("token")) {
+    request->send(400, "application/json",
+                  "{\"error\":\"Missing media browser request\"}");
+    return;
+  }
+  const std::string value = request->arg("token");
+  char *end = nullptr;
+  const unsigned long token = strtoul(value.c_str(), &end, 10);
+  if (value.empty() || *end != '\0' || token == 0 || token > UINT32_MAX) {
+    request->send(400, "application/json", "{\"error\":\"Invalid token\"}");
+    return;
+  }
+  GalleryMediaString response;
+  switch (gallery_media_poll(static_cast<uint32_t>(token), response)) {
+    case GalleryMediaResult::PENDING:
+      request->send(200, "application/json", "{\"pending\":true}");
+      break;
+    case GalleryMediaResult::SUCCESS: {
+      GalleryMediaString body = "{\"result\":";
+      body += response;
+      body += "}";
+      request->send(200, "application/json", body.c_str());
+      break;
+    }
+    case GalleryMediaResult::ERROR: {
+      JsonDocument error(ha_psram_json_allocator());
+      error["error"] = response.c_str();
+      std::string body;
+      serializeJson(error, body);
+      request->send(502, "application/json", body.c_str());
+      break;
+    }
+    case GalleryMediaResult::NOT_FOUND:
+      request->send(404, "application/json",
+                    "{\"error\":\"Media browser request expired\"}");
+      break;
+  }
+}
 
 bool ApiTilesHandler::canHandle(AsyncWebServerRequest* request) const {
   const auto url = request_url(request);
@@ -1552,6 +1652,7 @@ void ApiTilesHandler::handleRequest(AsyncWebServerRequest* request) {
           "energy_entity",    "media_entity",    "climate_entity",
           "cover_entity",     "camera_entity",   "animation_file",
           "wled_entity",      "wled_preset_entity", "wled_restart_entity",
+          "gallery_entity",   "gallery_path", "gallery_media_folder",
           "climate_geometry", "text_value",
           "key_macro",
           "clock_show_time",  "clock_show_date", "clock_show_weekday",
@@ -1575,6 +1676,8 @@ void ApiTilesHandler::handleRequest(AsyncWebServerRequest* request) {
                                         "animation_fps",
                                         "animation_fit",
                                         "animation_zoom",
+                                        "gallery_source",
+                                        "gallery_interval",
                                         "clock_time_format",
                                         "clock_date_format",
                                         "clock_time_alignment",
@@ -2127,8 +2230,8 @@ void EntityOptionsHandler::handleRequest(AsyncWebServerRequest* request) {
     bool sd_write_failed = false;
     bool entity_file_failed = false;
     size_t processed_objects = 0;
-    std::array<FILE*, 11> entity_files{};
-    std::array<bool, 11> array_empty{};
+    std::array<FILE*, 12> entity_files{};
+    std::array<bool, 12> array_empty{};
 
     static void append_escaped(FILE* file, const std::string& value) {
       for (char c : value) {
@@ -2189,7 +2292,7 @@ void EntityOptionsHandler::handleRequest(AsyncWebServerRequest* request) {
           domain == "sensor" &&
           attributes.is<JsonObjectConst>() &&
           attributes["device_class"] == "energy";
-      size_t category = 11;
+      size_t category = 12;
       if (is_energy_sensor || domain == "energy")
         category = 3;
       else if (domain == "sensor" || domain == "binary_sensor")
@@ -2211,9 +2314,11 @@ void EntityOptionsHandler::handleRequest(AsyncWebServerRequest* request) {
         category = 9;
       else if (domain == "button")
         category = 10;
+      else if (domain == "image")
+        category = 11;
       else if (domain == "scene" || domain == "script")
         category = 8;
-      if (category == 11) return;
+      if (category == 12) return;
       append_entity(category, id, t);
     }
 
@@ -2261,20 +2366,22 @@ void EntityOptionsHandler::handleRequest(AsyncWebServerRequest* request) {
   response.array_empty.fill(true);
   static constexpr const char* const category_names[] = {
       "sensors", "switches", "weathers", "energy", "media",
-      "climates", "covers", "cameras", "scenes", "selects", "buttons"};
+      "climates", "covers", "cameras", "scenes", "selects", "buttons",
+      "images"};
   static constexpr const char* const category_file_names[] = {
       "eo_s", "eo_sw", "eo_w", "eo_e", "eo_m",
-      "eo_c", "eo_cv", "eo_cam", "eo_sc", "eo_sel", "eo_btn"};
+      "eo_c", "eo_cv", "eo_cam", "eo_sc", "eo_sel", "eo_btn",
+      "eo_img"};
   auto entity_tmp_paths =
-      std::make_unique<std::array<std::string, 11>>();
-  auto entity_paths = std::make_unique<std::array<std::string, 11>>();
+      std::make_unique<std::array<std::string, 12>>();
+  auto entity_paths = std::make_unique<std::array<std::string, 12>>();
   if (!esphome::spiffs::ensure_mounted()) {
     request->send(507, "application/json; charset=utf-8",
                   "{\"success\":false,\"error\":\"SPIFFS is unavailable\"}");
     return;
   }
   bool entity_files_ready = true;
-  for (size_t i = 0; i < 11; ++i) {
+  for (size_t i = 0; i < 12; ++i) {
     (*entity_paths)[i] =
         std::string("/spiffs/") + category_file_names[i] + ".json";
     (*entity_tmp_paths)[i] = (*entity_paths)[i] + ".tmp";
@@ -2410,7 +2517,7 @@ void EntityOptionsHandler::handleRequest(AsyncWebServerRequest* request) {
                   "request failed\"}");
     return;
   }
-  for (size_t i = 0; i < 11; ++i) {
+  for (size_t i = 0; i < 12; ++i) {
     remove((*entity_paths)[i].c_str());
     if (rename((*entity_tmp_paths)[i].c_str(), (*entity_paths)[i].c_str()) != 0)
       response.entity_file_failed = true;
@@ -2496,7 +2603,7 @@ void EntityOptionsHandler::handleRequest(AsyncWebServerRequest* request) {
   bool send_failed =
       httpd_resp_send_chunk(*request, kResponsePrefix,
                             sizeof(kResponsePrefix) - 1) != ESP_OK;
-  for (size_t i = 0; i < 11; ++i) {
+  for (size_t i = 0; i < 12; ++i) {
     ESP_LOGI("web_admin_local.entity_options", "Processing category: %s", category_names[i]);
     if (send_failed) break;
     send_failed = httpd_resp_send_chunk(*request, ",\"", 2) != ESP_OK;

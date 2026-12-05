@@ -1,0 +1,36 @@
+#include <algorithm>
+#include <climits>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <iterator>
+#include <vector>
+
+#define STBI_ONLY_GIF
+#define STB_IMAGE_IMPLEMENTATION
+#include "../stb_image.h"
+#define HATI_GIF_DECODER_IMPLEMENTATION
+#include "../gallery_gif_decoder.h"
+
+int main(int argc, char **argv) {
+  if (argc != 3) return 2;
+  std::ifstream input(argv[1], std::ios::binary);
+  std::vector<uint8_t> data((std::istreambuf_iterator<char>(input)), {});
+  GalleryGifDecoder decoder(data.data(), data.size());
+  if (!decoder.initialize(1920U * 1088U)) return 3;
+  std::fprintf(stderr, "repeats=%d\n", decoder.repeat_count());
+  std::ofstream output(argv[2], std::ios::binary);
+  for (int pass = 0; pass < 2; ++pass) {
+    if (pass != 0 && !decoder.restart()) return 4;
+    for (;;) {
+      const auto result = decoder.next();
+      if (result == GalleryGifDecoder::Result::END) break;
+      if (result == GalleryGifDecoder::Result::ERROR) return 5;
+      std::printf("%d %d %d\n", decoder.width(), decoder.height(),
+                  decoder.delay_ms());
+      output.write(reinterpret_cast<const char *>(decoder.pixels()),
+                   decoder.width() * decoder.height() * 4);
+    }
+  }
+  return output ? 0 : 6;
+}

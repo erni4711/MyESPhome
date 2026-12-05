@@ -4,6 +4,8 @@
 #endif
 #include "ha_ws_client.h"
 #include "energy_data.h"
+#include "gallery_media.h"
+#include "gallery_media_json.h"
 
 #include <esp_log.h>
 #include <esp_heap_caps.h>
@@ -40,12 +42,13 @@ namespace web_admin_local {
 
 namespace {
 
-// Non-state protocol messages are expected to be small. get_states replies
-// are parsed incrementally and never stored as one complete WebSocket message.
-constexpr size_t kMaxMessageBytes = 32684;
+// get_states replies are parsed incrementally. Media Browser folders can
+// contain substantially larger non-state responses.
+constexpr size_t kMaxMessageBytes = 256 * 1024;
+constexpr size_t kMaxMediaBrowseMessageBytes = 1024 * 1024;
 constexpr size_t kStreamProbeBytes = 512;
 constexpr size_t kMaxStateObjectBytes = 65536;
-constexpr size_t kMaxQueuedJsonBytes = 65536;  // queue item storage is PSRAM-backed
+constexpr size_t kMaxQueuedJsonBytes = kMaxMessageBytes + 1;
 constexpr size_t kQueueLength = 4;
 
 struct QueuedJson {
@@ -110,6 +113,7 @@ bool g_started = false;
 std::atomic<bool> g_authenticated{false};
 std::atomic<bool> g_authenticated_on_loop{false};
 std::atomic<uint32_t> g_command_request_id{0};
+std::atomic<uint32_t> g_media_browse_request_id{0};
 uint32_t g_subscribed_id = 0;
 uint32_t g_get_states_id = 0;
 uint32_t g_last_message_id = 0;
@@ -331,15 +335,26 @@ void handle_json_document(JsonDocument& doc) {
   }
 }
 
-void handle_text_message(const char* message, size_t message_size) {
+void handle_text_message(const char* message, size_t message_size,
+                         bool filter_media_browse = false) {
   log_websocket_message("RX", message, message_size);
   JsonDocument doc(&g_psram_json_allocator);
-  const DeserializationError err = deserializeJson(doc, message, message_size);
+  const DeserializationError err = filter_media_browse
+      ? deserialize_gallery_browse(doc, message, message_size)
+      : deserializeJson(doc, message, message_size);
   if (err) {
     ESP_LOGW(TAG,
              "Failed to parse Home Assistant websocket message (%s), %u bytes",
              err.c_str(), static_cast<unsigned>(message_size));
     return;
+  }
+  if (filter_media_browse && measureJson(doc) >= kMaxQueuedJsonBytes) {
+    const uint32_t id = doc["id"] | 0;
+    doc.clear();
+    doc["type"] = "result";
+    doc["id"] = id;
+    doc["success"] = false;
+    doc["error"]["message"] = "Media folder contains too many entries";
   }
   handle_json_document(doc);
 }
@@ -348,6 +363,7 @@ void reset_connection_state() {
   g_authenticated.store(false);
   g_authenticated_on_loop.store(false);
   g_command_request_id.store(0);
+  g_media_browse_request_id.store(0);
   g_rx_buffer.clear();
   g_stream_probe.clear();
   g_state_object.clear();
@@ -461,6 +477,20 @@ void consume_get_states_stream(const char* data, size_t size) {
   }
 }
 
+uint32_t probe_request_id() {
+  const size_t key = g_stream_probe.find("\"id\"");
+  const size_t colon = key == std::string::npos
+                           ? std::string::npos
+                           : g_stream_probe.find(':', key + 4);
+  if (colon == std::string::npos) return 0;
+  const char *begin = g_stream_probe.c_str() + colon + 1;
+  char *end = nullptr;
+  const unsigned long id = std::strtoul(begin, &end, 10);
+  return end != begin && id != 0 && id <= UINT32_MAX
+             ? static_cast<uint32_t>(id)
+             : 0;
+}
+
 void handle_websocket_data(const char* message, size_t message_size,
                            size_t payload_size, bool final_chunk) {
   if (!g_get_states_stream) {
@@ -470,7 +500,9 @@ void handle_websocket_data(const char* message, size_t message_size,
     if (g_stream_probe.size() < kStreamProbeBytes) {
       g_stream_probe.append(message, probe_bytes);
     }
-    if (payload_size <= kMaxMessageBytes) {
+    const bool may_be_large_media = g_media_browse_request_id.load() != 0;
+    if (payload_size <= kMaxMessageBytes ||
+        (may_be_large_media && payload_size <= kMaxMediaBrowseMessageBytes)) {
       g_rx_buffer.append(message, message_size);
     }
     const size_t stream_start = find_result_array_start(g_stream_probe);
@@ -490,10 +522,28 @@ void handle_websocket_data(const char* message, size_t message_size,
     } else if (final_chunk) {
       if (payload_size <= kMaxMessageBytes) {
         handle_text_message(g_rx_buffer.data(), g_rx_buffer.size());
+      } else if (payload_size <= kMaxMediaBrowseMessageBytes &&
+                 probe_request_id() != 0 &&
+                 probe_request_id() == g_media_browse_request_id.load() &&
+                 g_rx_buffer.size() == payload_size) {
+        handle_text_message(g_rx_buffer.data(), g_rx_buffer.size(), true);
       } else {
         ESP_LOGW(
             TAG,
-            "Unable to identify oversized Home Assistant websocket message");
+            "Home Assistant websocket response exceeds %u bytes",
+            static_cast<unsigned>(may_be_large_media ? kMaxMediaBrowseMessageBytes
+                                                     : kMaxMessageBytes));
+        const uint32_t id = probe_request_id();
+        if (id != 0 && id == g_command_request_id.load()) {
+          JsonDocument error(&g_psram_json_allocator);
+          error["type"] = "result";
+          error["id"] = id;
+          error["success"] = false;
+          error["error"]["message"] = may_be_large_media
+              ? "Home Assistant media response exceeds 1 MiB"
+              : "Home Assistant response exceeds 256 KiB";
+          enqueue_protocol_message(error.as<JsonObject>());
+        }
       }
     }
   } else {
@@ -742,7 +792,8 @@ void ha_ws_client_discard_pending_states() {
   }
 }
 
-uint32_t ha_ws_client_send_request(const std::string &json_fields) {
+uint32_t ha_ws_client_send_request(const std::string &json_fields,
+                                   bool media_browse) {
   if (!g_authenticated.load() || g_client == nullptr || json_fields.empty())
     return 0;
   uint32_t expected = 0;
@@ -753,6 +804,7 @@ uint32_t ha_ws_client_send_request(const std::string &json_fields) {
   }
   const uint32_t id = next_message_id();
   g_command_request_id.store(id);
+  if (media_browse) g_media_browse_request_id.store(id);
   const std::string message =
       "{\"id\":" + std::to_string(id) + "," + json_fields + "}";
   const int sent = esp_websocket_client_send_text(
@@ -760,6 +812,7 @@ uint32_t ha_ws_client_send_request(const std::string &json_fields) {
       pdMS_TO_TICKS(5000));
   if (sent < 0) {
     g_command_request_id.store(0);
+    if (media_browse) g_media_browse_request_id.store(0);
     ESP_LOGW(TAG, "Failed to send Home Assistant request id=%lu",
              static_cast<unsigned long>(id));
     return 0;
@@ -772,6 +825,8 @@ uint32_t ha_ws_client_send_request(const std::string &json_fields) {
 void ha_ws_client_release_request(uint32_t request_id) {
   uint32_t expected = request_id;
   g_command_request_id.compare_exchange_strong(expected, 0);
+  expected = request_id;
+  g_media_browse_request_id.compare_exchange_strong(expected, 0);
 }
 
 bool ha_ws_client_is_authenticated() { return g_authenticated.load(); }
@@ -881,9 +936,10 @@ void ha_ws_client_loop() {
                err.c_str());
       continue;
     }
-    if (state_doc["type"] == "result")
+    if (state_doc["type"] == "result") {
+      gallery_media_handle_ws_message(state_doc);
       energy_handle_ws_message(state_doc);
-    else
+    } else
       if (g_tiles_renderer != nullptr) {
         g_tiles_renderer->apply_ha_entity_state(state_doc);
       }
@@ -893,6 +949,7 @@ void ha_ws_client_loop() {
     ESP_LOGD(TAG, "Finished processing %d states and energy updates", i);
   }
   energy_service();
+  gallery_media_service();
   //if (display_update_blocked)
   //  esphome::mipi_rgb::set_display_update_blocked(false);
 }

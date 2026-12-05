@@ -123,6 +123,29 @@ named **Displayed Folder**. Its options use the names stored in
 folder displayed by HATi, while navigation performed on the touchscreen
 updates the select entity's state.
 
+## Gallery tile
+
+Gallery tiles show JPEG, PNG, and animated GIF images from an SD-card folder,
+a Home Assistant image entity, or a Home Assistant Media Browser folder.
+Choose a Media Browser folder in the editor; its subfolders are included
+recursively. Media Browser slideshows support up to 128 folders and 4,096 images
+and report an error rather than displaying a partial selection when a limit is
+exceeded. SD files and Media Browser downloads are limited to 10 MiB; image
+entity downloads are limited to 512 KiB. Media Browser URLs must be accessible
+without an Authorization header and must not require redirects. A single
+Media Browser response must fit within the 1 MiB WebSocket message limit, and
+its filtered metadata must fit within 256 KiB. Larger responses are rejected
+instead of returning a partial folder.
+On ESP32-P4, large JPEGs from Media Browser are decoded at reduced resolution
+in the background, respecting EXIF orientation. Resolution may be reduced
+further when memory is limited; if necessary, the previous image is cleared
+and the download retried. Unsupported images and allocation failures are
+skipped and reported.
+GIF frames are limited to
+2,088,960 pixels, use the GIF's frame delays and repeat count, and have a
+minimum delay of 20 ms. Invalid images and allocation failures are reported
+on the tile and in the device logs.
+
 ## Home Assistant websocket live updates
 
 ### WLED tile

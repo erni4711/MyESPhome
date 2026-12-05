@@ -2,10 +2,13 @@
 #include "../hatifonts/mdi_icons.h"
 #include "ha_ws_client.h"
 #include "energy_data.h"
+#include "gallery_media.h"
+#include "gallery_jpeg.h"
 #include <esp_log.h>
 #include <esp_heap_caps.h>
 #include <lvgl.h>
 #include <src/widgets/dropdown/lv_dropdown.h>
+#include <src/misc/cache/lv_cache.h>
 #include <ArduinoJson.h>
 #include <esp_http_client.h>
 #include <soc/soc_caps.h>
@@ -29,6 +32,11 @@
 #include <set>
 #include <unordered_map>
 #include <utility>
+#include <atomic>
+#include <climits>
+#include <new>
+#include <dirent.h>
+#include <sys/stat.h>
 #include <esp_timer.h>
 #include "esphome/components/spiffs/spiffs.h"
 static void *media_stbi_malloc(size_t size) {
@@ -42,8 +50,13 @@ static void media_stbi_free(void *pointer) { heap_caps_free(pointer); }
 #define STBI_REALLOC(pointer, size) media_stbi_realloc(pointer, size)
 #define STBI_FREE(pointer) media_stbi_free(pointer)
 #define STBI_ONLY_JPEG
+#define STBI_ONLY_PNG
+#define STBI_ONLY_GIF
+#define STBI_GIF_YIELD() vTaskDelay(1)
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
+#define HATI_GIF_DECODER_IMPLEMENTATION
+#include "gallery_gif_decoder.h"
 
 static const char *TAG = "tiles_lvgl";
 
@@ -70,6 +83,7 @@ bool hourly_weather_valid[48] = {};
 constexpr size_t kMaxRestResponseBytes = 65536;
 constexpr size_t kMaxMediaArtworkBytes = 512 * 1024;
 constexpr size_t kMaxMediaArtworkPixels = 1920U * 1088U;
+constexpr size_t kMaxGalleryImageBytes = 10 * 1024 * 1024;
 constexpr size_t kMaxServicePathBytes = 192;
 constexpr size_t kMaxServiceBodyBytes = 512;
 
@@ -803,15 +817,40 @@ void register_ha_climate_widget(const std::string &entity_id,
 struct MediaArtworkDownload {
   uint8_t *data = nullptr;
   size_t size = 0;
+  size_t capacity = 0;
+  size_t limit = kMaxMediaArtworkBytes;
+  bool failed = false;
+  const char *failure_reason = "";
 
   bool append(const uint8_t *chunk, size_t length) {
-    if (chunk == nullptr || length > kMaxMediaArtworkBytes ||
-        size > kMaxMediaArtworkBytes - length)
+    if (chunk == nullptr || length > limit || size > limit - length) {
+      failed = true;
+      failure_reason = chunk == nullptr ? "invalid data" : "image exceeds size limit";
       return false;
-    if (data == nullptr) {
-      data = static_cast<uint8_t *>(heap_caps_malloc(
-          kMaxMediaArtworkBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-      if (data == nullptr) return false;
+    }
+    if (size + length > capacity) {
+      size_t new_capacity =
+          std::min(limit, std::max(size + length, capacity ? capacity * 2 : 4096U));
+      auto *new_data = static_cast<uint8_t *>(heap_caps_realloc(
+          data, new_capacity, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+      if (new_data == nullptr && new_capacity > size + length) {
+        new_capacity = std::min(limit, size + length +
+            std::min<size_t>(64U * 1024U, limit - size - length));
+        new_data = static_cast<uint8_t *>(heap_caps_realloc(
+            data, new_capacity, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (new_data == nullptr && new_capacity > size + length) {
+          new_capacity = size + length;
+          new_data = static_cast<uint8_t *>(heap_caps_realloc(
+              data, new_capacity, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        }
+      }
+      if (new_data == nullptr) {
+        failed = true;
+        failure_reason = "PSRAM allocation failed";
+        return false;
+      }
+      data = new_data;
+      capacity = new_capacity;
     }
     std::memcpy(data + size, chunk, length);
     size += length;
@@ -924,11 +963,21 @@ void register_ha_camera_widget(const std::string &entity_id,
   ESP_LOGD(TAG, "Registered camera widget for %s", entity_id.c_str());
 }
 
-bool update_media_artwork(lv_obj_t *image, const std::string &picture_url) {
+static bool gallery_start_gif(lv_obj_t *image, uint8_t *data, size_t size);
+static void gallery_stop_gif(lv_obj_t *image);
+
+static bool is_gif(const uint8_t *data, size_t size) {
+  return size >= 6 && (std::memcmp(data, "GIF87a", 6) == 0 ||
+                       std::memcmp(data, "GIF89a", 6) == 0);
+}
+
+bool update_media_artwork(lv_obj_t *image, const std::string &picture_url,
+                          bool gallery = false) {
   if (image == nullptr) return false;
   ESP_LOGD(TAG, "Media artwork update requested: image=%p url_length=%u",
            static_cast<void *>(image),
            static_cast<unsigned>(picture_url.size()));
+  if (gallery) gallery_stop_gif(image);
   release_media_artwork(image);
   lv_image_set_src(image, nullptr);
   lv_obj_add_flag(image, LV_OBJ_FLAG_HIDDEN);
@@ -965,11 +1014,14 @@ bool update_media_artwork(lv_obj_t *image, const std::string &picture_url) {
            static_cast<unsigned>(kMaxMediaArtworkBytes));
   const std::string auth = "Bearer " + home_assistant_token;
   esp_http_client_set_header(client, "Authorization", auth.c_str());
-  esp_http_client_set_header(client, "Accept", "image/jpeg");
+  esp_http_client_set_header(client, "Accept",
+                             gallery ? "image/gif, image/png, image/jpeg"
+                                     : "image/jpeg");
   const esp_err_t result = esp_http_client_perform(client);
   const int status = esp_http_client_get_status_code(client);
   esp_http_client_cleanup(client);
-  if (result != ESP_OK || status < 200 || status >= 300 || download.size == 0) {
+  if (result != ESP_OK || status < 200 || status >= 300 || download.size == 0 ||
+      download.failed) {
     ESP_LOGW(TAG, "Media artwork request failed (status=%d, error=%s)",
              status, esp_err_to_name(result));
     if (url.find("/api/camera_proxy/") != std::string::npos &&
@@ -990,6 +1042,20 @@ bool update_media_artwork(lv_obj_t *image, const std::string &picture_url) {
     ESP_LOGW(TAG, "Media artwork response is too short: %u bytes",
              static_cast<unsigned>(download.size));
   }
+  if (gallery && is_gif(download.data, download.size)) {
+    if (!gallery_start_gif(image, download.data, download.size)) return false;
+    download.data = nullptr;
+    return true;
+  }
+  return display_image_from_memory(image, download.data, download.size);
+}
+
+bool display_image_from_memory(lv_obj_t *image, const uint8_t *data,
+                               size_t size) {
+  if (image == nullptr || data == nullptr || size == 0) return false;
+  release_media_artwork(image);
+  lv_image_set_src(image, nullptr);
+  lv_obj_add_flag(image, LV_OBJ_FLAG_HIDDEN);
 
   uint32_t decoded_width = 0;
   uint32_t decoded_height = 0;
@@ -997,154 +1063,161 @@ bool update_media_artwork(lv_obj_t *image, const std::string &picture_url) {
   uint8_t *pixels = nullptr;
   uint32_t output_size = 0;
   esp_err_t decode_result = ESP_ERR_NOT_SUPPORTED;
+  const bool is_jpeg = size >= 2 && data[0] == 0xff && data[1] == 0xd8;
 #if SOC_JPEG_DECODE_SUPPORTED
-  jpeg_decode_picture_info_t info = {};
-  const esp_err_t info_result =
-      jpeg_decoder_get_info(download.data, download.size, &info);
-  const bool hardware_header_valid = info_result == ESP_OK;
-  if (info_result != ESP_OK) {
-    int software_width = 0;
-    int software_height = 0;
-    if (!stbi_info_from_memory(download.data, static_cast<int>(download.size),
-                               &software_width, &software_height,
-                               nullptr) ||
-        software_width <= 0 || software_height <= 0) {
-      ESP_LOGW(TAG, "Media artwork is not a supported JPEG (%s); software header parsing failed: %s",
+  if (is_jpeg) {
+    jpeg_decode_picture_info_t info = {};
+    const esp_err_t info_result = jpeg_decoder_get_info(data, size, &info);
+    const bool hardware_header_valid = info_result == ESP_OK;
+    if (info_result != ESP_OK) {
+      int software_width = 0;
+      int software_height = 0;
+      if (!stbi_info_from_memory(data, static_cast<int>(size),
+                                 &software_width, &software_height,
+                                 nullptr) ||
+          software_width <= 0 || software_height <= 0) {
+        ESP_LOGW(TAG, "Media artwork is not a supported JPEG (%s); software header parsing failed: %s",
+                 esp_err_to_name(info_result),
+                 stbi_failure_reason() ? stbi_failure_reason() : "unknown error");
+        return false;
+      }
+      info.width = static_cast<uint32_t>(software_width);
+      info.height = static_cast<uint32_t>(software_height);
+      ESP_LOGD(TAG, "Hardware JPEG header parsing failed (%s); using software metadata: %ux%u",
                esp_err_to_name(info_result),
-               stbi_failure_reason() ? stbi_failure_reason() : "unknown error");
-      return false;
+               static_cast<unsigned>(info.width),
+               static_cast<unsigned>(info.height));
     }
-    info.width = static_cast<uint32_t>(software_width);
-    info.height = static_cast<uint32_t>(software_height);
-    ESP_LOGD(TAG, "Hardware JPEG header parsing failed (%s); using software metadata: %ux%u",
-             esp_err_to_name(info_result),
+    ESP_LOGD(TAG, "Media artwork JPEG metadata: %ux%u sampling=%d",
              static_cast<unsigned>(info.width),
-             static_cast<unsigned>(info.height));
-  }
-  ESP_LOGD(TAG, "Media artwork JPEG metadata: %ux%u sampling=%d",
-           static_cast<unsigned>(info.width), static_cast<unsigned>(info.height),
-           static_cast<int>(info.sample_method));
+             static_cast<unsigned>(info.height),
+             static_cast<int>(info.sample_method));
 
 #if 0
-  if (info.width == 0 || info.height == 0 || info.width > 512 ||
-      info.height > 512) {
-    ESP_LOGW(TAG, "Media artwork dimensions exceed 512x512");
-    return false;
-  }
+    if (info.width == 0 || info.height == 0 || info.width > 512 ||
+        info.height > 512) {
+      ESP_LOGW(TAG, "Media artwork dimensions exceed 512x512");
+      return false;
+    }
 #endif
-  decoded_width = (info.width + 15U) & ~15U;
-  decoded_height = (info.height + 15U) & ~15U;
-  pixel_bytes =
-      static_cast<size_t>(decoded_width) * decoded_height * 2U;
-  jpeg_decode_memory_alloc_cfg_t output_memory_config = {};
-  output_memory_config.buffer_direction = JPEG_DEC_ALLOC_OUTPUT_BUFFER;
-  size_t allocated_pixel_bytes = 0;
-  pixels = static_cast<uint8_t *>(jpeg_alloc_decoder_mem(
-      pixel_bytes, &output_memory_config, &allocated_pixel_bytes));
-  if (pixels == nullptr) {
-    ESP_LOGW(TAG, "Unable to allocate %u media artwork bytes in PSRAM",
+    decoded_width = (info.width + 15U) & ~15U;
+    decoded_height = (info.height + 15U) & ~15U;
+    pixel_bytes =
+        static_cast<size_t>(decoded_width) * decoded_height * 2U;
+    jpeg_decode_memory_alloc_cfg_t output_memory_config = {};
+    output_memory_config.buffer_direction = JPEG_DEC_ALLOC_OUTPUT_BUFFER;
+    size_t allocated_pixel_bytes = 0;
+    pixels = static_cast<uint8_t *>(jpeg_alloc_decoder_mem(
+        pixel_bytes, &output_memory_config, &allocated_pixel_bytes));
+    if (pixels == nullptr) {
+      ESP_LOGW(TAG, "Unable to allocate %u media artwork bytes in PSRAM",
+               static_cast<unsigned>(pixel_bytes));
+      return false;
+    }
+    pixel_bytes = allocated_pixel_bytes;
+    ESP_LOGD(TAG, "Allocated media artwork decode buffer: %u bytes in PSRAM",
              static_cast<unsigned>(pixel_bytes));
-    return false;
-  }
-  pixel_bytes = allocated_pixel_bytes;
-  ESP_LOGD(TAG, "Allocated media artwork decode buffer: %u bytes in PSRAM",
-           static_cast<unsigned>(pixel_bytes));
-  if (hardware_header_valid) {
-    jpeg_decode_engine_cfg_t engine_config = {};
-    engine_config.timeout_ms = 5000;
-    jpeg_decoder_handle_t decoder = nullptr;
-    const esp_err_t engine_result =
-        jpeg_new_decoder_engine(&engine_config, &decoder);
-    if (engine_result == ESP_OK) {
-      jpeg_decode_cfg_t decode_config = {};
-      decode_config.output_format = JPEG_DECODE_OUT_FORMAT_RGB565;
-      decode_config.rgb_order = JPEG_DEC_RGB_ELEMENT_ORDER_BGR;
-      decode_config.conv_std = JPEG_YUV_RGB_CONV_STD_BT601;
-      decode_result = jpeg_decoder_process(
-          decoder, &decode_config, download.data, download.size, pixels,
-          pixel_bytes, &output_size);
-      jpeg_del_decoder_engine(decoder);
-    } else {
-      decode_result = engine_result;
+    if (hardware_header_valid) {
+      jpeg_decode_engine_cfg_t engine_config = {};
+      engine_config.timeout_ms = 5000;
+      jpeg_decoder_handle_t decoder = nullptr;
+      const esp_err_t engine_result =
+          jpeg_new_decoder_engine(&engine_config, &decoder);
+      if (engine_result == ESP_OK) {
+        jpeg_decode_cfg_t decode_config = {};
+        decode_config.output_format = JPEG_DECODE_OUT_FORMAT_RGB565;
+        decode_config.rgb_order = JPEG_DEC_RGB_ELEMENT_ORDER_BGR;
+        decode_config.conv_std = JPEG_YUV_RGB_CONV_STD_BT601;
+        decode_result = jpeg_decoder_process(
+            decoder, &decode_config, data, size, pixels,
+            pixel_bytes, &output_size);
+        jpeg_del_decoder_engine(decoder);
+      } else {
+        decode_result = engine_result;
+      }
     }
   }
 #endif
   if (decode_result != ESP_OK || output_size == 0) {
     heap_caps_free(pixels);
-    ESP_LOGW(TAG, "Hardware JPEG decode failed (%s, output=%u); trying software decoder",
-             esp_err_to_name(decode_result), static_cast<unsigned>(output_size));
+    if (is_jpeg)
+      ESP_LOGW(TAG, "Hardware JPEG decode failed (%s, output=%u); trying software decoder",
+               esp_err_to_name(decode_result), static_cast<unsigned>(output_size));
     int software_width = 0;
     int software_height = 0;
     int software_channels = 0;
-    if (!stbi_info_from_memory(download.data,
-                               static_cast<int>(download.size),
+    if (!stbi_info_from_memory(data,
+                               static_cast<int>(size),
                                &software_width, &software_height,
                                &software_channels) ||
         software_width <= 0 || software_height <= 0 ||
         static_cast<size_t>(software_width) >
             kMaxMediaArtworkPixels /
                 static_cast<size_t>(software_height)) {
-      ESP_LOGW(TAG, "Software JPEG dimensions are invalid or too large");
+      ESP_LOGW(TAG, "Software image dimensions are invalid or too large");
       return false;
     }
 #if defined(CONFIG_IDF_TARGET_ESP32S3)
-    decoded_width = static_cast<uint32_t>(software_width);
-    decoded_height = static_cast<uint32_t>(software_height);
-    pixel_bytes = static_cast<size_t>(decoded_width) * decoded_height * 2U;
-    pixels = static_cast<uint8_t *>(heap_caps_malloc(
-        pixel_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (pixels == nullptr) {
-      ESP_LOGW(TAG, "Unable to allocate ROM JPEG output in PSRAM");
-      return false;
-    }
-    if (!decode_jpeg_with_rom(download.data, download.size, pixels,
-                              decoded_width)) {
-      heap_caps_free(pixels);
-      return false;
-    }
-    output_size = static_cast<uint32_t>(pixel_bytes);
-    ESP_LOGD(TAG, "ROM JPEG decode completed: %ux%u output=%u bytes",
-             static_cast<unsigned>(decoded_width),
-             static_cast<unsigned>(decoded_height),
-             static_cast<unsigned>(output_size));
-#else
-    stbi_uc *software_pixels = stbi_load_from_memory(
-        download.data, static_cast<int>(download.size), &software_width,
-        &software_height, &software_channels, 3);
-    if (software_pixels == nullptr) {
-      ESP_LOGW(TAG, "Software JPEG decode failed: %s",
-               stbi_failure_reason() ? stbi_failure_reason() : "unknown error");
-      return false;
-    }
-    decoded_width = static_cast<uint32_t>(software_width);
-    decoded_height = static_cast<uint32_t>(software_height);
-    pixel_bytes = static_cast<size_t>(decoded_width) * decoded_height * 2U;
-    pixels = static_cast<uint8_t *>(heap_caps_malloc(
-        pixel_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (pixels == nullptr) {
-      stbi_image_free(software_pixels);
-      ESP_LOGW(TAG, "Unable to allocate software JPEG output in PSRAM");
-      return false;
-    }
-    for (size_t i = 0; i < static_cast<size_t>(software_width) *
-                               static_cast<size_t>(software_height);
-         ++i) {
-      const uint8_t red = software_pixels[i * 3];
-      const uint8_t green = software_pixels[i * 3 + 1];
-      const uint8_t blue = software_pixels[i * 3 + 2];
-      const uint16_t rgb565 = static_cast<uint16_t>(
-          ((red & 0xF8) << 8) | ((green & 0xFC) << 3) | (blue >> 3));
-      std::memcpy(pixels + i * 2, &rgb565, sizeof(rgb565));
-    }
-    stbi_image_free(software_pixels);
-    output_size = static_cast<uint32_t>(pixel_bytes);
-    ESP_LOGD(TAG, "Software JPEG decode completed: %ux%u output=%u bytes",
-             static_cast<unsigned>(decoded_width),
-             static_cast<unsigned>(decoded_height),
-             static_cast<unsigned>(output_size));
+    if (is_jpeg) {
+      decoded_width = static_cast<uint32_t>(software_width);
+      decoded_height = static_cast<uint32_t>(software_height);
+      pixel_bytes = static_cast<size_t>(decoded_width) * decoded_height * 2U;
+      pixels = static_cast<uint8_t *>(heap_caps_malloc(
+          pixel_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+      if (pixels == nullptr) {
+        ESP_LOGW(TAG, "Unable to allocate ROM JPEG output in PSRAM");
+        return false;
+      }
+      if (!decode_jpeg_with_rom(data, size, pixels,
+                                decoded_width)) {
+        heap_caps_free(pixels);
+        return false;
+      }
+      output_size = static_cast<uint32_t>(pixel_bytes);
+      ESP_LOGD(TAG, "ROM JPEG decode completed: %ux%u output=%u bytes",
+               static_cast<unsigned>(decoded_width),
+               static_cast<unsigned>(decoded_height),
+               static_cast<unsigned>(output_size));
+    } else
 #endif
+    {
+      stbi_uc *software_pixels = stbi_load_from_memory(
+          data, static_cast<int>(size), &software_width,
+          &software_height, &software_channels, 3);
+      if (software_pixels == nullptr) {
+        ESP_LOGW(TAG, "Software image decode failed: %s",
+                 stbi_failure_reason() ? stbi_failure_reason() : "unknown error");
+        return false;
+      }
+      decoded_width = static_cast<uint32_t>(software_width);
+      decoded_height = static_cast<uint32_t>(software_height);
+      pixel_bytes = static_cast<size_t>(decoded_width) * decoded_height * 2U;
+      pixels = static_cast<uint8_t *>(heap_caps_malloc(
+          pixel_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+      if (pixels == nullptr) {
+        stbi_image_free(software_pixels);
+        ESP_LOGW(TAG, "Unable to allocate software image output in PSRAM");
+        return false;
+      }
+      for (size_t i = 0; i < static_cast<size_t>(software_width) *
+                                 static_cast<size_t>(software_height);
+           ++i) {
+        const uint8_t red = software_pixels[i * 3];
+        const uint8_t green = software_pixels[i * 3 + 1];
+        const uint8_t blue = software_pixels[i * 3 + 2];
+        const uint16_t rgb565 = static_cast<uint16_t>(
+            ((red & 0xF8) << 8) | ((green & 0xFC) << 3) | (blue >> 3));
+        std::memcpy(pixels + i * 2, &rgb565, sizeof(rgb565));
+      }
+      stbi_image_free(software_pixels);
+      output_size = static_cast<uint32_t>(pixel_bytes);
+      ESP_LOGD(TAG, "Software image decode completed: %ux%u output=%u bytes",
+               static_cast<unsigned>(decoded_width),
+               static_cast<unsigned>(decoded_height),
+               static_cast<unsigned>(output_size));
+    }
   }
-  ESP_LOGD(TAG, "JPEG decode completed: output=%u bytes", 
+  ESP_LOGD(TAG, "Image decode completed: output=%u bytes",
            static_cast<unsigned>(output_size));
 
   MediaArtwork artwork;
@@ -1222,6 +1295,897 @@ void process_one_ha_camera_frame() {
     }
   }
   if (!loaded) g_next_camera_frame_us = now + 10000000;
+}
+
+// ── Gallery tile slideshow ────────────────────────────────────────────────
+//
+// All gallery state is owned by the ESPHome/LVGL loop task: tiles are built,
+// slides advance, and bindings are removed (LV_EVENT_DELETE) on that task,
+// so no registry mutex is needed.
+
+struct GalleryGifState {
+  explicit GalleryGifState(uint8_t *input, size_t size)
+      : data(input), decoder(input, size), mutex(xSemaphoreCreateMutex()) {}
+  GalleryGifState(const std::string &path, size_t size)
+      : data(nullptr), decoder(nullptr, 0), mutex(xSemaphoreCreateMutex()),
+        sd_file(path), input_size(size) {}
+  ~GalleryGifState() {
+    if (mutex != nullptr) vSemaphoreDelete(mutex);
+    heap_caps_free(data);
+  }
+  void retain() { references.fetch_add(1, std::memory_order_relaxed); }
+  void release() {
+    if (references.fetch_sub(1, std::memory_order_acq_rel) == 1) delete this;
+  }
+
+  uint8_t *data;
+  GalleryGifDecoder decoder;
+  SemaphoreHandle_t mutex;
+  std::string sd_file;
+  size_t input_size = 0;
+  std::atomic<unsigned> references{1};
+  std::atomic<bool> cancelled{false};
+  bool initialized = false;
+  bool busy = false;
+  bool ready = false;
+  bool failed = false;
+  bool finished = false;
+  unsigned completed_loops = 0;
+  int64_t next_queue_retry_us = 0;
+};
+
+struct GalleryMediaDownloadState {
+  explicit GalleryMediaDownloadState(std::string address)
+      : url(std::move(address)), mutex(xSemaphoreCreateMutex()) {}
+  ~GalleryMediaDownloadState() {
+    if (mutex != nullptr) vSemaphoreDelete(mutex);
+    heap_caps_free(data);
+    heap_caps_free(pixels);
+  }
+  void retain() { references.fetch_add(1, std::memory_order_relaxed); }
+  void release() {
+    if (references.fetch_sub(1, std::memory_order_acq_rel) == 1) delete this;
+  }
+  std::string url;
+  SemaphoreHandle_t mutex;
+  std::atomic<unsigned> references{1};
+  std::atomic<bool> cancelled{false};
+  uint8_t *data = nullptr;
+  uint8_t *pixels = nullptr;
+  size_t size = 0;
+  uint32_t width = 0;
+  uint32_t height = 0;
+  bool done = false;
+  bool success = false;
+  bool frame_allocation_failed = false;
+};
+
+struct GalleryBinding {
+  lv_obj_t *image = nullptr;
+  lv_obj_t *status = nullptr;
+  lv_obj_t *placeholder_icon = nullptr;
+  int source = 0;            // 0 = SD folder, 1 = HA image entity, 2 = HA media
+  std::string sd_path;       // sanitized path relative to /sdcard
+  std::string entity_id;
+  std::string media_folder;
+  std::vector<std::string> media_directories;
+  std::set<std::string> media_seen_directories;
+  std::set<GalleryMediaString, std::less<GalleryMediaString>,
+           GalleryMediaAllocator<GalleryMediaString>> media_seen_files;
+  std::vector<const GalleryMediaString *,
+              GalleryMediaAllocator<const GalleryMediaString *>> media_files;
+  std::string media_current_id;
+  std::string media_resolve_id;
+  uint32_t media_request = 0;
+  bool media_request_resolve = false;
+  bool media_scanning = false;
+  bool media_rescan_next = false;
+  GalleryMediaDownloadState *media_download = nullptr;
+  int64_t interval_us = 10 * 1000000LL;
+  size_t next_file_index = 0;
+  int64_t next_due_us = 0;
+  bool has_image = false;
+  GalleryGifState *gif = nullptr;
+  int64_t next_frame_us = 0;
+  std::string current_file;
+};
+
+static std::vector<GalleryBinding> g_gallery_bindings;
+static int64_t g_next_gallery_us = 0;
+constexpr size_t kMaxGalleryFiles = 128;
+constexpr size_t kMaxGalleryMediaFiles = 4096;
+constexpr size_t kMaxGalleryDirectories = 128;
+static QueueHandle_t g_gallery_gif_queue = nullptr;
+static QueueHandle_t g_gallery_media_download_queue = nullptr;
+static void gallery_set_status(GalleryBinding &binding, const char *text);
+
+static void gallery_media_download_worker(void *) {
+  for (;;) {
+    GalleryMediaDownloadState *state = nullptr;
+    if (xQueueReceive(g_gallery_media_download_queue, &state, portMAX_DELAY) != pdTRUE)
+      continue;
+    if (state->cancelled.load(std::memory_order_relaxed)) {
+      state->release();
+      continue;
+    }
+    MediaArtworkDownload download;
+    download.limit = kMaxGalleryImageBytes;
+    esp_http_client_config_t config = {};
+    config.url = state->url.c_str();
+    config.method = HTTP_METHOD_GET;
+    config.timeout_ms = 10000;
+    config.disable_auto_redirect = true;
+    config.event_handler = media_artwork_http_event;
+    config.user_data = &download;
+    esp_http_client_handle_t client = esp_http_client_init(&config);
+    bool success = false;
+    uint8_t *decoded = nullptr;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    bool frame_allocation_failed = false;
+    bool decode_failed = false;
+    if (client != nullptr) {
+      esp_http_client_set_header(client, "Accept", "image/gif, image/png, image/jpeg");
+      const esp_err_t result = esp_http_client_perform(client);
+      const int status = esp_http_client_get_status_code(client);
+      success = result == ESP_OK && status >= 200 && status < 300 &&
+                download.size > 0 && !download.failed;
+      if (success && download.capacity > download.size) {
+        auto *trimmed = static_cast<uint8_t *>(heap_caps_realloc(
+            download.data, download.size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (trimmed != nullptr) {
+          download.data = trimmed;
+          download.capacity = download.size;
+        } else {
+          ESP_LOGW(TAG, "Gallery: unable to trim media download buffer");
+        }
+      }
+#if defined(CONFIG_IDF_TARGET_ESP32P4)
+      if (success && download.size >= 2 && download.data[0] == 0xff &&
+          download.data[1] == 0xd8) {
+        int source_width = 0;
+        int source_height = 0;
+        if (stbi_info_from_memory(download.data, static_cast<int>(download.size),
+                                  &source_width, &source_height, nullptr) &&
+            source_width > 0 && source_height > 0 &&
+            static_cast<size_t>(source_width) >
+                kMaxMediaArtworkPixels / static_cast<size_t>(source_height)) {
+          int decode_error = 0;
+          success = gallery_decode_large_jpeg(download.data, download.size,
+                                              &decoded, &width, &height,
+                                              &decode_error);
+          decode_failed = !success;
+          frame_allocation_failed = !success && decode_error == -3;
+          if (!success)
+            ESP_LOGW(TAG, "Gallery: unable to decode large JPEG (error=%d, largest_psram=%u)",
+                     decode_error, static_cast<unsigned>(heap_caps_get_largest_free_block(
+                                       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
+        }
+      }
+#endif
+      if (!success && download.failed)
+        ESP_LOGW(TAG, "Gallery: media download failed (%s, bytes=%u, limit=%u)",
+                 download.failure_reason, static_cast<unsigned>(download.size),
+                 static_cast<unsigned>(download.limit));
+      else if (!success && !decode_failed)
+        ESP_LOGW(TAG, "Gallery: media download failed (status=%d, error=%s)",
+                 status, esp_err_to_name(result));
+      esp_http_client_cleanup(client);
+    } else {
+      ESP_LOGW(TAG, "Gallery: unable to initialize media download");
+    }
+    xSemaphoreTake(state->mutex, portMAX_DELAY);
+    state->success = success;
+    state->frame_allocation_failed = frame_allocation_failed;
+    if (success) {
+      if (decoded != nullptr) {
+        state->pixels = decoded;
+        state->width = width;
+        state->height = height;
+      } else {
+        state->data = download.data;
+        state->size = download.size;
+        download.data = nullptr;
+      }
+    }
+    state->done = true;
+    xSemaphoreGive(state->mutex);
+    state->release();
+  }
+}
+
+static bool gallery_start_media_download(GalleryBinding &binding,
+                                         const std::string &resolved_url) {
+  std::string url = resolved_url;
+  if (!url.empty() && url.front() == '/') {
+    std::string base = home_assistant_url;
+    while (!base.empty() && base.back() == '/') base.pop_back();
+    url = base + url;
+  }
+  if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0) {
+    ESP_LOGW(TAG, "Gallery: media source returned an unsupported URL");
+    return false;
+  }
+  if (g_gallery_media_download_queue == nullptr) {
+    g_gallery_media_download_queue = xQueueCreate(4, sizeof(GalleryMediaDownloadState *));
+    if (g_gallery_media_download_queue == nullptr) {
+      ESP_LOGW(TAG, "Gallery: unable to allocate media download queue");
+      return false;
+    }
+    if (xTaskCreate(gallery_media_download_worker, "gallery_media", 12288,
+                    nullptr, 1, nullptr) != pdPASS) {
+      vQueueDelete(g_gallery_media_download_queue);
+      g_gallery_media_download_queue = nullptr;
+      ESP_LOGW(TAG, "Gallery: unable to start media download task");
+      return false;
+    }
+  }
+  auto *state = new (std::nothrow) GalleryMediaDownloadState(std::move(url));
+  if (state == nullptr || state->mutex == nullptr) {
+    if (state != nullptr) state->release();
+    ESP_LOGW(TAG, "Gallery: unable to allocate media download state");
+    return false;
+  }
+  state->retain();
+  if (xQueueSend(g_gallery_media_download_queue, &state, 0) != pdTRUE) {
+    state->release();
+    state->release();
+    ESP_LOGW(TAG, "Gallery: media download queue is full");
+    return false;
+  }
+  binding.media_download = state;
+  return true;
+}
+
+static void gallery_gif_worker(void *) {
+  for (;;) {
+    GalleryGifState *state = nullptr;
+    if (xQueueReceive(g_gallery_gif_queue, &state, portMAX_DELAY) != pdTRUE)
+      continue;
+    if (state->cancelled.load(std::memory_order_relaxed)) {
+      state->release();
+      continue;
+    }
+    bool ok = true;
+    if (!state->initialized) {
+      if (!state->sd_file.empty()) {
+        FILE *file = fopen(state->sd_file.c_str(), "rb");
+        if (file == nullptr) {
+          ESP_LOGW(TAG, "Gallery: unable to open GIF file %s",
+                   state->sd_file.c_str());
+          ok = false;
+        } else {
+          state->data = static_cast<uint8_t *>(heap_caps_malloc(
+              state->input_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+          if (state->data == nullptr) {
+            ESP_LOGW(TAG, "Gallery: unable to allocate GIF file buffer");
+            ok = false;
+          } else {
+            size_t offset = 0;
+            while (offset < state->input_size &&
+                   !state->cancelled.load(std::memory_order_relaxed)) {
+              const size_t count = std::min<size_t>(32768, state->input_size - offset);
+              const size_t bytes = fread(state->data + offset, 1, count, file);
+              offset += bytes;
+              if (bytes != count) break;
+              vTaskDelay(1);
+            }
+            if (offset != state->input_size) {
+              if (!state->cancelled.load(std::memory_order_relaxed))
+                ESP_LOGW(TAG, "Gallery: short read from GIF file %s",
+                         state->sd_file.c_str());
+              ok = false;
+            }
+          }
+          fclose(file);
+        }
+        if (ok) state->decoder.set_input(state->data, state->input_size);
+      }
+      if (ok) ok = state->decoder.initialize(kMaxMediaArtworkPixels);
+      state->initialized = ok;
+    }
+    bool finished = false;
+    if (ok) {
+      auto result = state->decoder.next();
+      if (result == GalleryGifDecoder::Result::END) {
+        ++state->completed_loops;
+        const int repeats = state->decoder.repeat_count();
+        finished = repeats < 0 ||
+                   (repeats > 0 &&
+                    state->completed_loops > static_cast<unsigned>(repeats));
+        if (!finished) {
+          ok = state->decoder.restart();
+          if (ok) result = state->decoder.next();
+        }
+      }
+      ok = ok && (finished || result == GalleryGifDecoder::Result::FRAME);
+    }
+    if (!ok) ESP_LOGW(TAG, "Gallery: GIF decoding failed or image is invalid");
+    xSemaphoreTake(state->mutex, portMAX_DELAY);
+    state->ready = ok && !finished;
+    state->failed = !ok;
+    state->finished = finished;
+    state->busy = false;
+    xSemaphoreGive(state->mutex);
+    state->release();
+  }
+}
+
+static bool gallery_ensure_gif_worker() {
+  if (g_gallery_gif_queue != nullptr) return true;
+  g_gallery_gif_queue = xQueueCreate(4, sizeof(GalleryGifState *));
+  if (g_gallery_gif_queue == nullptr) {
+    ESP_LOGW(TAG, "Gallery: unable to allocate GIF work queue");
+    return false;
+  }
+  if (xTaskCreate(gallery_gif_worker, "gallery_gif", 32768, nullptr, 1,
+                  nullptr) != pdPASS) {
+    vQueueDelete(g_gallery_gif_queue);
+    g_gallery_gif_queue = nullptr;
+    ESP_LOGW(TAG, "Gallery: unable to start GIF decoder task");
+    return false;
+  }
+  return true;
+}
+
+static void gallery_stop_gif(lv_obj_t *image) {
+  for (auto &binding : g_gallery_bindings) {
+    if (binding.image != image || binding.gif == nullptr) continue;
+    binding.gif->cancelled.store(true, std::memory_order_relaxed);
+    binding.gif->release();
+    binding.gif = nullptr;
+    binding.current_file.clear();
+  }
+}
+
+static bool gallery_attach_gif(lv_obj_t *image, GalleryGifState *state) {
+  for (auto &binding : g_gallery_bindings) {
+    if (binding.image != image) continue;
+    gallery_stop_gif(image);
+    binding.gif = state;
+    binding.next_frame_us = 0;
+    return true;
+  }
+  ESP_LOGW(TAG, "Gallery: GIF image has no registered tile");
+  return false;
+}
+
+static bool gallery_start_gif(lv_obj_t *image, uint8_t *data, size_t size) {
+  if (!gallery_ensure_gif_worker()) return false;
+  auto *state = new (std::nothrow) GalleryGifState(data, size);
+  if (state != nullptr && state->mutex != nullptr &&
+      gallery_attach_gif(image, state))
+    return true;
+  if (state != nullptr) {
+    state->data = nullptr;
+    state->release();
+  }
+  ESP_LOGW(TAG, "Gallery: unable to start GIF playback");
+  return false;
+}
+
+static bool gallery_start_sd_gif(lv_obj_t *image, const std::string &path,
+                                 size_t size) {
+  if (!gallery_ensure_gif_worker()) return false;
+  auto *state = new (std::nothrow) GalleryGifState(path, size);
+  if (state != nullptr && state->mutex != nullptr &&
+      gallery_attach_gif(image, state))
+    return true;
+  if (state != nullptr) state->release();
+  ESP_LOGW(TAG, "Gallery: unable to start SD GIF playback");
+  return false;
+}
+
+static void gallery_process_gif(GalleryBinding &binding, int64_t now) {
+  GalleryGifState *state = binding.gif;
+  if (state == nullptr) return;
+  xSemaphoreTake(state->mutex, portMAX_DELAY);
+  if (state->failed) {
+    xSemaphoreGive(state->mutex);
+    lv_image_set_src(binding.image, nullptr);
+    lv_obj_add_flag(binding.image, LV_OBJ_FLAG_HIDDEN);
+    release_media_artwork(binding.image);
+    gallery_stop_gif(binding.image);
+    binding.has_image = false;
+    gallery_set_status(binding, "Invalid GIF");
+    return;
+  }
+  if (state->ready && now >= binding.next_frame_us) {
+    const uint32_t width = static_cast<uint32_t>(state->decoder.width());
+    const uint32_t height = static_cast<uint32_t>(state->decoder.height());
+    const size_t pixels = static_cast<size_t>(width) * height;
+    auto artwork = media_artwork_cache.find(binding.image);
+    if (artwork == media_artwork_cache.end()) {
+      MediaArtwork frame;
+      frame.pixels = static_cast<uint8_t *>(heap_caps_malloc(
+          pixels * 4, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+      if (frame.pixels == nullptr) {
+        state->failed = true;
+        xSemaphoreGive(state->mutex);
+        ESP_LOGW(TAG, "Gallery: unable to allocate GIF display frame");
+        return;
+      }
+      frame.descriptor.header.cf = LV_COLOR_FORMAT_ARGB8888;
+      frame.descriptor.header.w = width;
+      frame.descriptor.header.h = height;
+      frame.descriptor.data_size = pixels * 4;
+      frame.descriptor.data = frame.pixels;
+      artwork = media_artwork_cache.emplace(binding.image, frame).first;
+    }
+    const uint8_t *source = state->decoder.pixels();
+    uint8_t *dest = artwork->second.pixels;
+    for (size_t i = 0; i < pixels; ++i) {
+      dest[i * 4] = source[i * 4 + 2];
+      dest[i * 4 + 1] = source[i * 4 + 1];
+      dest[i * 4 + 2] = source[i * 4];
+      dest[i * 4 + 3] = source[i * 4 + 3];
+    }
+    lv_image_cache_drop(&artwork->second.descriptor);
+    lv_image_set_src(binding.image, &artwork->second.descriptor);
+    const uint32_t target_width = lv_obj_get_width(binding.image);
+    const uint32_t target_height = lv_obj_get_height(binding.image);
+    if (target_width > 0 && target_height > 0)
+      lv_image_set_scale(binding.image,
+                         std::min(target_width * 256U / width,
+                                  target_height * 256U / height));
+    lv_obj_clear_flag(binding.image, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_invalidate(binding.image);
+    binding.next_frame_us = now +
+        static_cast<int64_t>(state->decoder.delay_ms()) * 1000;
+    state->ready = false;
+  }
+  if (!state->busy && !state->ready && !state->finished &&
+      now >= state->next_queue_retry_us) {
+    state->busy = true;
+    state->retain();
+    if (xQueueSend(g_gallery_gif_queue, &state, 0) != pdTRUE) {
+      state->busy = false;
+      state->release();
+      state->next_queue_retry_us = now + 1000000;
+      ESP_LOGW(TAG, "Gallery: GIF decoder queue is full");
+    }
+  }
+  xSemaphoreGive(state->mutex);
+}
+
+static bool gallery_extension_supported(const std::string &name) {
+  const size_t dot = name.find_last_of('.');
+  if (dot == std::string::npos) return false;
+  std::string ext = name.substr(dot + 1);
+  std::transform(ext.begin(), ext.end(), ext.begin(),
+                 [](unsigned char c) { return std::tolower(c); });
+  return ext == "jpg" || ext == "jpeg" || ext == "png" || ext == "gif";
+}
+
+// Keeps gallery folder lookups inside /sdcard: strips leading slashes and
+// rejects any ".." path segment.
+static std::string sanitize_gallery_path(const std::string &raw) {
+  std::string path = raw;
+  while (!path.empty() && (path.front() == '/' || path.front() == '\\'))
+    path.erase(path.begin());
+  while (!path.empty() && (path.back() == '/' || path.back() == '\\'))
+    path.pop_back();
+  if (path.find("..") != std::string::npos) return {};
+  return path;
+}
+
+static void gallery_set_status(GalleryBinding &binding, const char *text) {
+  if (binding.status != nullptr) {
+    lv_label_set_text(binding.status, text);
+    lv_obj_clear_flag(binding.status, LV_OBJ_FLAG_HIDDEN);
+  }
+  if (binding.placeholder_icon != nullptr && !binding.has_image)
+    lv_obj_clear_flag(binding.placeholder_icon, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void gallery_mark_loaded(GalleryBinding &binding) {
+  binding.has_image = true;
+  if (binding.status != nullptr)
+    lv_obj_add_flag(binding.status, LV_OBJ_FLAG_HIDDEN);
+  if (binding.placeholder_icon != nullptr)
+    lv_obj_add_flag(binding.placeholder_icon, LV_OBJ_FLAG_HIDDEN);
+}
+
+// Lists supported image files in /sdcard/<path>, sorted by name and bounded
+// to kMaxGalleryFiles entries so one huge folder cannot stall the loop task.
+static std::vector<std::string> gallery_list_files(const std::string &sd_path) {
+  std::vector<std::string> files;
+  const std::string dir_path =
+      sd_path.empty() ? std::string("/sdcard") : "/sdcard/" + sd_path;
+  DIR *dir = opendir(dir_path.c_str());
+  if (dir == nullptr) return files;
+  struct dirent *entry;
+  while ((entry = readdir(dir)) != nullptr &&
+         files.size() < kMaxGalleryFiles) {
+    if (entry->d_type == DT_DIR) continue;
+    const std::string name = entry->d_name;
+    if (name.empty() || name.front() == '.') continue;
+    if (gallery_extension_supported(name)) files.push_back(name);
+  }
+  closedir(dir);
+  std::sort(files.begin(), files.end());
+  return files;
+}
+
+static bool gallery_show_sd_file(GalleryBinding &binding,
+                                 const std::string &file_path) {
+  FILE *file = fopen(file_path.c_str(), "rb");
+  if (file == nullptr) {
+    ESP_LOGW(TAG, "Gallery: unable to open %s", file_path.c_str());
+    return false;
+  }
+  fseek(file, 0, SEEK_END);
+  const long file_size = ftell(file);
+  rewind(file);
+  if (file_size <= 0 ||
+      static_cast<size_t>(file_size) > kMaxGalleryImageBytes) {
+    fclose(file);
+    ESP_LOGW(TAG, "Gallery: %s is empty or exceeds %u bytes",
+             file_path.c_str(), static_cast<unsigned>(kMaxGalleryImageBytes));
+    return false;
+  }
+  uint8_t signature[6] = {};
+  const size_t signature_size = fread(signature, 1, sizeof(signature), file);
+  rewind(file);
+  if (is_gif(signature, signature_size)) {
+    fclose(file);
+    lv_image_set_src(binding.image, nullptr);
+    lv_obj_add_flag(binding.image, LV_OBJ_FLAG_HIDDEN);
+    release_media_artwork(binding.image);
+    return gallery_start_sd_gif(binding.image, file_path,
+                                static_cast<size_t>(file_size));
+  }
+  uint8_t *buffer = static_cast<uint8_t *>(heap_caps_malloc(
+      static_cast<size_t>(file_size), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  if (buffer == nullptr) {
+    fclose(file);
+    ESP_LOGW(TAG, "Gallery: unable to allocate %ld bytes in PSRAM", file_size);
+    return false;
+  }
+  const size_t read_size =
+      fread(buffer, 1, static_cast<size_t>(file_size), file);
+  fclose(file);
+  bool shown = false;
+  if (read_size == static_cast<size_t>(file_size)) {
+    gallery_stop_gif(binding.image);
+    shown = display_image_from_memory(binding.image, buffer, read_size);
+  } else {
+    ESP_LOGW(TAG, "Gallery: short read from %s", file_path.c_str());
+  }
+  heap_caps_free(buffer);
+  return shown;
+}
+
+static void gallery_media_error(GalleryBinding &binding, const char *message) {
+  ESP_LOGW(TAG, "Gallery: %s", message);
+  binding.media_scanning = false;
+  binding.media_directories.clear();
+  binding.media_files.clear();
+  binding.media_seen_files.clear();
+  binding.media_seen_directories.clear();
+  binding.media_rescan_next = false;
+  binding.next_due_us = esp_timer_get_time() + 10000000;
+  gallery_set_status(binding, message);
+}
+
+static void gallery_process_media(GalleryBinding &binding) {
+  if (binding.source != 2) return;
+  if (binding.media_download != nullptr) {
+    auto *state = binding.media_download;
+    xSemaphoreTake(state->mutex, portMAX_DELAY);
+    if (!state->done) {
+      xSemaphoreGive(state->mutex);
+      return;
+    }
+    if (state->frame_allocation_failed &&
+        media_artwork_cache.find(binding.image) != media_artwork_cache.end()) {
+      lv_image_set_src(binding.image, nullptr);
+      lv_obj_add_flag(binding.image, LV_OBJ_FLAG_HIDDEN);
+      release_media_artwork(binding.image);
+      binding.has_image = false;
+      binding.media_download = nullptr;
+      const bool restarted = gallery_start_media_download(binding, state->url);
+      xSemaphoreGive(state->mutex);
+      state->release();
+      if (!restarted) gallery_media_error(binding, "Media download failed");
+      return;
+    }
+    bool shown = false;
+    if (state->success) {
+      if (state->pixels != nullptr) {
+        gallery_stop_gif(binding.image);
+        lv_image_set_src(binding.image, nullptr);
+        release_media_artwork(binding.image);
+        MediaArtwork artwork;
+        artwork.pixels = state->pixels;
+        artwork.descriptor.header.cf = LV_COLOR_FORMAT_RGB565;
+        artwork.descriptor.header.w = state->width;
+        artwork.descriptor.header.h = state->height;
+        artwork.descriptor.data_size = state->width * state->height * 2U;
+        artwork.descriptor.data = artwork.pixels;
+        state->pixels = nullptr;
+        auto entry = media_artwork_cache.emplace(binding.image, artwork).first;
+        lv_image_set_src(binding.image, &entry->second.descriptor);
+        const uint32_t target_width = lv_obj_get_width(binding.image);
+        const uint32_t target_height = lv_obj_get_height(binding.image);
+        if (target_width > 0 && target_height > 0)
+          lv_image_set_scale(binding.image,
+                             std::min(target_width * 256U / state->width,
+                                      target_height * 256U / state->height));
+        lv_obj_clear_flag(binding.image, LV_OBJ_FLAG_HIDDEN);
+        shown = true;
+      } else if (is_gif(state->data, state->size)) {
+        lv_image_set_src(binding.image, nullptr);
+        lv_obj_add_flag(binding.image, LV_OBJ_FLAG_HIDDEN);
+        release_media_artwork(binding.image);
+        if (gallery_start_gif(binding.image, state->data, state->size)) {
+          state->data = nullptr;
+          shown = true;
+        }
+      } else {
+        gallery_stop_gif(binding.image);
+        shown = display_image_from_memory(binding.image, state->data, state->size);
+      }
+    }
+    xSemaphoreGive(state->mutex);
+    binding.media_download = nullptr;
+    state->release();
+    if (shown) {
+      binding.media_current_id = binding.media_resolve_id;
+      gallery_mark_loaded(binding);
+      binding.next_due_us = esp_timer_get_time() + binding.interval_us;
+    } else {
+      binding.media_current_id.clear();
+      ESP_LOGW(TAG, "Gallery: media image unavailable");
+      gallery_set_status(binding, "Media image unavailable");
+      binding.next_due_us = esp_timer_get_time() + binding.interval_us;
+    }
+    return;
+  }
+  if (binding.media_request != 0) {
+    GalleryMediaString response;
+    const GalleryMediaResult result = gallery_media_poll(binding.media_request, response);
+    if (result == GalleryMediaResult::PENDING) return;
+    binding.media_request = 0;
+    if (result != GalleryMediaResult::SUCCESS) {
+      gallery_media_error(binding, "Media request failed");
+      return;
+    }
+    JsonDocument document(ha_psram_json_allocator());
+    if (deserializeJson(document, response)) {
+      gallery_media_error(binding, "Invalid media response");
+      return;
+    }
+    if (binding.media_request_resolve) {
+      const char *url = document["url"] | "";
+      if (!gallery_start_media_download(binding, url))
+        gallery_media_error(binding, "Media download failed");
+      return;
+    }
+    JsonArrayConst children = document["children"].as<JsonArrayConst>();
+    if (children.isNull()) {
+      gallery_media_error(binding, "Invalid media folder");
+      return;
+    }
+    for (JsonObjectConst child : children) {
+      const std::string id = child["media_content_id"] | "";
+      if (id.empty() || id.size() > 1024 || id.rfind("media-source://", 0) != 0) {
+        gallery_media_error(binding, "Invalid media item");
+        return;
+      }
+      if (child["can_expand"] | false) {
+        if (binding.media_seen_directories.insert(id).second) {
+          if (binding.media_seen_directories.size() > kMaxGalleryDirectories) {
+            gallery_media_error(binding, "Too many media folders");
+            return;
+          }
+          binding.media_directories.push_back(id);
+        }
+      }
+      const std::string type = child["media_content_type"] | "";
+      const std::string title = child["title"] | "";
+      const bool supported_type = type == "image/jpeg" || type == "image/png" ||
+                                  type == "image/gif";
+      if ((child["can_play"] | false) &&
+          (supported_type || gallery_extension_supported(title) ||
+           gallery_extension_supported(id))) {
+        const auto inserted = binding.media_seen_files.emplace(id.c_str());
+        if (!inserted.second) continue;
+        if (binding.media_seen_files.size() > kMaxGalleryMediaFiles) {
+          gallery_media_error(binding, "Too many media images");
+          return;
+        }
+        binding.media_files.push_back(&*inserted.first);
+      }
+    }
+  }
+  if (!binding.media_scanning) return;
+  if (!binding.media_directories.empty()) {
+    const uint32_t token = gallery_media_request(binding.media_directories.back(), false);
+    if (token == 0) {
+      gallery_media_error(binding, "Media queue unavailable");
+      return;
+    }
+    binding.media_directories.pop_back();
+    binding.media_request = token;
+    binding.media_request_resolve = false;
+    return;
+  }
+  binding.media_scanning = false;
+  std::sort(binding.media_files.begin(), binding.media_files.end(),
+            [](const GalleryMediaString *a, const GalleryMediaString *b) {
+              return *a < *b;
+            });
+  binding.next_file_index = 0;
+  if (binding.media_files.empty()) {
+    gallery_media_error(binding, "No media images");
+  } else {
+    binding.next_due_us = 0;
+  }
+}
+
+static void gallery_advance(GalleryBinding &binding) {
+  if (binding.source == 2) {
+    if (binding.media_folder.empty()) {
+      gallery_set_status(binding, "No media folder");
+      return;
+    }
+    if (binding.media_scanning || binding.media_request != 0 ||
+        binding.media_download != nullptr) return;
+    if (binding.media_files.empty() || binding.media_rescan_next) {
+      binding.media_files.clear();
+      binding.media_seen_files.clear();
+      binding.media_seen_directories.clear();
+      binding.media_directories.clear();
+      binding.media_directories.push_back(binding.media_folder);
+      binding.media_seen_directories.insert(binding.media_folder);
+      binding.media_rescan_next = false;
+      binding.media_scanning = true;
+      gallery_process_media(binding);
+      return;
+    }
+    const GalleryMediaString &selected =
+        *binding.media_files[binding.next_file_index++];
+    binding.media_resolve_id.assign(selected.data(), selected.size());
+    if (binding.next_file_index >= binding.media_files.size()) {
+      binding.next_file_index = 0;
+      binding.media_rescan_next = true;
+    }
+    if (binding.media_files.size() == 1 && binding.gif != nullptr &&
+        binding.media_current_id == binding.media_resolve_id) return;
+    binding.media_request = gallery_media_request(binding.media_resolve_id, true);
+    binding.media_request_resolve = true;
+    if (binding.media_request == 0)
+      gallery_media_error(binding, "Media queue unavailable");
+    return;
+  }
+  if (binding.source == 1) {
+    if (binding.entity_id.empty()) {
+      gallery_set_status(binding, "No entity");
+      return;
+    }
+    std::string url;
+    const auto picture_url = g_camera_picture_urls.find(binding.entity_id);
+    if (picture_url != g_camera_picture_urls.end() &&
+        !picture_url->second.empty()) {
+      url = picture_url->second;
+    } else {
+      url = "/api/image_proxy/" + binding.entity_id;
+    }
+    if (update_media_artwork(binding.image, url, true)) {
+      gallery_mark_loaded(binding);
+    } else {
+      binding.has_image = false;
+      gallery_set_status(binding, "Unavailable");
+    }
+    return;
+  }
+
+  const std::vector<std::string> files = gallery_list_files(binding.sd_path);
+  if (files.empty()) {
+    gallery_set_status(binding, "No images");
+    return;
+  }
+  const std::string dir_path = binding.sd_path.empty()
+                                   ? std::string("/sdcard")
+                                   : "/sdcard/" + binding.sd_path;
+  if (files.size() == 1 && binding.gif != nullptr &&
+      binding.current_file == dir_path + "/" + files.front())
+    return;
+  // Try each file once per tick at most, skipping unreadable entries.
+  for (size_t attempt = 0; attempt < files.size(); ++attempt) {
+    const std::string &name = files[binding.next_file_index % files.size()];
+    binding.next_file_index =
+        (binding.next_file_index + 1) % files.size();
+    if (gallery_show_sd_file(binding, dir_path + "/" + name)) {
+      binding.current_file = dir_path + "/" + name;
+      gallery_mark_loaded(binding);
+      return;
+    }
+  }
+  if (!binding.has_image) gallery_set_status(binding, "No images");
+}
+
+void register_gallery_widget(const std::string &entity_id, int source,
+                             const std::string &sd_path,
+                             const std::string &media_folder, int interval_sec,
+                             lv_obj_t *image, lv_obj_t *status,
+                             lv_obj_t *placeholder_icon) {
+  if (image == nullptr) return;
+  GalleryBinding binding;
+  binding.image = image;
+  binding.status = status;
+  binding.placeholder_icon = placeholder_icon;
+  binding.source = source == 1 || source == 2 ? source : 0;
+  binding.sd_path = sanitize_gallery_path(sd_path);
+  if (binding.source == 0 && binding.sd_path.empty()) binding.sd_path = "gallery";
+  binding.entity_id = entity_id;
+  binding.media_folder = media_folder;
+  const int clamped_interval =
+      std::max(1, std::min(interval_sec > 0 ? interval_sec : 10, 86400));
+  binding.interval_us = static_cast<int64_t>(clamped_interval) * 1000000LL;
+  binding.next_due_us = 0;  // load the first image as soon as possible
+  ESP_LOGD(TAG, "Registered gallery widget: source=%d path='%s' entity='%s'",
+           binding.source, binding.sd_path.c_str(), entity_id.c_str());
+  g_gallery_bindings.push_back(std::move(binding));
+  lv_obj_add_event_cb(image, [](lv_event_t *event) {
+    if (lv_event_get_code(event) != LV_EVENT_DELETE) return;
+    lv_obj_t *object =
+        static_cast<lv_obj_t *>(lv_event_get_current_target(event));
+    gallery_stop_gif(object);
+    release_media_artwork(object);
+    for (auto &entry : g_gallery_bindings) {
+      if (entry.image != object) continue;
+      gallery_media_cancel(entry.media_request);
+      if (entry.media_download != nullptr) {
+        entry.media_download->cancelled.store(true, std::memory_order_relaxed);
+        entry.media_download->release();
+        entry.media_download = nullptr;
+      }
+    }
+    g_gallery_bindings.erase(
+        std::remove_if(g_gallery_bindings.begin(), g_gallery_bindings.end(),
+                       [object](const GalleryBinding &entry) {
+                         return entry.image == object;
+                       }),
+        g_gallery_bindings.end());
+  }, LV_EVENT_DELETE, nullptr);
+  if (status != nullptr) {
+    lv_obj_add_event_cb(status, [](lv_event_t *event) {
+      if (lv_event_get_code(event) != LV_EVENT_DELETE) return;
+      lv_obj_t *object =
+          static_cast<lv_obj_t *>(lv_event_get_current_target(event));
+      for (auto &entry : g_gallery_bindings)
+        if (entry.status == object) entry.status = nullptr;
+    }, LV_EVENT_DELETE, nullptr);
+  }
+  if (placeholder_icon != nullptr) {
+    lv_obj_add_event_cb(placeholder_icon, [](lv_event_t *event) {
+      if (lv_event_get_code(event) != LV_EVENT_DELETE) return;
+      lv_obj_t *object =
+          static_cast<lv_obj_t *>(lv_event_get_current_target(event));
+      for (auto &entry : g_gallery_bindings)
+        if (entry.placeholder_icon == object) entry.placeholder_icon = nullptr;
+    }, LV_EVENT_DELETE, nullptr);
+  }
+}
+
+void process_one_gallery_slide() {
+  const int64_t now = esp_timer_get_time();
+  for (auto &binding : g_gallery_bindings) {
+    gallery_process_gif(binding, now);
+    gallery_process_media(binding);
+  }
+  if (now < g_next_gallery_us) return;
+  for (auto &binding : g_gallery_bindings) {
+    if (now < binding.next_due_us) continue;
+    binding.next_due_us = now + binding.interval_us;
+    // One decode per loop pass, with a short global gap so several gallery
+    // tiles never stack SD reads and decodes into a single iteration.
+    g_next_gallery_us = now + 500000;
+    gallery_advance(binding);
+    return;
+  }
 }
 
 void register_ha_switch_widget(const std::string &entity_id, lv_obj_t *switch_obj,
@@ -1561,7 +2525,7 @@ void TilesLvglRenderer::apply_ha_entity_state(const JsonDocument &state) {
   const std::string icon = attributes["icon"] | "";
   apply_entity_icon(id, icon);
 
-  if (id.rfind("camera.", 0) == 0) {
+  if (id.rfind("camera.", 0) == 0 || id.rfind("image.", 0) == 0) {
     const std::string entity_picture = attributes["entity_picture"] | "";
     if (!entity_picture.empty()) {
       g_camera_picture_urls[id] = entity_picture;
@@ -2437,6 +3401,8 @@ void add_ha_entities_on_folder(std::vector<std::string> &entities, int folder_id
           add_unique(tile.climate_battery_entity);
         if (tile.type == TILE_WLED) add_unique(tile.wled_preset_entity);
         if (tile.type == TILE_WLED) add_unique(tile.wled_restart_entity);
+      } else if (tile.type == TILE_GALLERY && tile.gallery_source == 1) {
+        add_unique(tile.entity_id);
       }
   }
 }
@@ -3308,6 +4274,10 @@ std::vector<TileData> read_tile_grid_for_lvgl(int folder_id) {
     d.switch_style      = t["switch_style"]     | 0;
     d.scene_alias       = t["scene_alias"]      | "";
     d.animation_file    = t["animation_file"]   | "";
+    d.gallery_source    = t["gallery_source"]   | 0;
+    d.gallery_path      = t["gallery_path"]     | "";
+    d.gallery_media_folder = t["gallery_media_folder"] | "";
+    d.gallery_interval  = t["gallery_interval"] | 10;
     d.text_value        = t["text_value"]       | "";
     d.text_value_font   = t["text_value_font"]  | 0;
     if (t["navigate_target"].is<const char *>()) {
@@ -3370,6 +4340,7 @@ void tile_widget_build_camera(lv_obj_t *parent, const TileData &tile);
 void tile_widget_build_settings(lv_obj_t *parent, const TileData &tile);
 void tile_widget_build_dart(lv_obj_t *parent, const TileData &tile);
 void tile_widget_build_wled(lv_obj_t *parent, const TileData &tile);
+void tile_widget_build_gallery(lv_obj_t *parent, const TileData &tile);
 
 
 // ── Shared helper: create a label with given text, colour, font size ──────────
@@ -3405,6 +4376,7 @@ static lv_color_t tile_bg_color(const TileData &tile) {
       case TILE_CLIMATE:  rgb = 0x2A1A1A; break;
       case TILE_DART:     rgb = 0x3A1E24; break;
       case TILE_WLED:     rgb = 0x202E3A; break;
+      case TILE_GALLERY:  rgb = 0x1A1A1A; break;
       default:            rgb = 0x353535; break;
     }
 
@@ -3530,6 +4502,7 @@ void TilesLvglRenderer::build_tile(lv_obj_t *page, const TileData &tile) {
     case TILE_SETTINGS: tile_widget_build_settings(tile_obj, tile); break;
     case TILE_DART:     tile_widget_build_dart(tile_obj, tile); break;
     case TILE_WLED:     tile_widget_build_wled(tile_obj, tile); break;
+    case TILE_GALLERY:  tile_widget_build_gallery(tile_obj, tile); break;
     case TILE_COVER:
     case TILE_ANIMATE:
       {
@@ -3706,6 +4679,7 @@ void TilesLvglRenderer::process_pending_refreshes() {
   process_one_ha_entity_state_rest();
   ha_ws_client_loop();
   process_one_ha_camera_frame();
+  process_one_gallery_slide();
 }
 
 void TilesLvglRenderer::refresh_all() {

@@ -165,6 +165,16 @@ esp32_hosted:
   active_high: true
 
 # Firmware update for esp32_hosted ESP32-C6
+update:
+  - platform: esp32_hosted
+    id: c6_hosted_update
+    name: ESP32 C6 Hosted Firmware
+    type: embedded
+    url: https://esphome.github.io/esp-hosted-firmware/v3.1.0/network_adapter_esp32c6.bin
+    sha256: 4ac31b47eb3bf7e239e657173dcb317433a2cc7799a4ec518aeda9856d06d614
+    on_update_available:
+      then:
+        - update.perform: c6_hosted_update
 # update:
 #   - platform: esp32_hosted
 #     name: ESP32 C6 Hosted Firmware
@@ -174,13 +184,13 @@ esp32_hosted:
 #     source: https://esphome.github.io/esp-hosted-firmware/manifest/esp32c6.json
 #     update_interval: 6h
 
-update:
-  - platform: esp32_hosted
-    type: embedded
-    id: c6_hosted_update
-    name: ESP32 C6 Hosted Firmware
-    path: firmware/esp32c6_hosted.bin
-    sha256: 0ec2d27db910051ad11ad5e26703af1544b7ac16fee1401f763e92907dce96c1
+# update:
+#   - platform: esp32_hosted
+#     type: embedded
+#     id: c6_hosted_update
+#     name: ESP32 C6 Hosted Firmware
+#     path: firmware/esp32c6_hosted.bin
+#     sha256: 0ec2d27db910051ad11ad5e26703af1544b7ac16fee1401f763e92907dce96c1
 
 
 button:
@@ -545,7 +555,7 @@ ota:
       #- switch.turn_on: restart_esp
       
 logger:
-  level: WARN
+  level: INFO
   hardware_uart: UART0
   baud_rate: 115200
 

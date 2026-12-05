@@ -1809,6 +1809,7 @@ function t(key) {
         rebuildEntitySelect(tab + '_climate_entity', data.climates);
         rebuildEntitySelect(tab + '_cover_entity', data.covers);
         rebuildEntitySelect(tab + '_camera_entity', data.cameras);
+        rebuildEntitySelect(tab + '_gallery_entity', data.images);
         rebuildEntitySelect(tab + '_scene_alias', data.scenes);
       })
       .catch(() => {});
@@ -3116,6 +3117,15 @@ function t(key) {
     const coverSelect = document.getElementById(prefix + '_cover_entity');
     const coverPopupModeSelect = document.getElementById(prefix + '_cover_popup_open_mode');
     const cameraSelect = document.getElementById(prefix + '_camera_entity');
+    const gallerySourceSelect =
+      document.getElementById(prefix + '_gallery_source');
+    const galleryEntitySelect =
+      document.getElementById(prefix + '_gallery_entity');
+    const galleryPathInput = document.getElementById(prefix + '_gallery_path');
+    const galleryMediaInput =
+      document.getElementById(prefix + '_gallery_media_folder');
+    const galleryIntervalInput =
+      document.getElementById(prefix + '_gallery_interval');
     const climatePopupModeSelect = document.getElementById(prefix + '_climate_popup_open_mode');
     const climateSlotSelects = Array.from(
       { length: 6 },
@@ -3318,6 +3328,33 @@ function t(key) {
       }
       maybeFillTitleFromEntity(tab, '_camera_entity');
       updateTilePreview(tab);
+      updateDraft(tab);
+      scheduleAutoSave(tab);
+    });
+    bindLive(gallerySourceSelect, 'change', 'gallerySource', () => {
+      updateGallerySourceFields(tab);
+      updateDraft(tab);
+      scheduleAutoSave(tab);
+    });
+    bindLive(galleryEntitySelect, 'change', 'galleryEntity', () => {
+      if (galleryEntitySelect.value) {
+        galleryEntitySelect.dataset.configuredValue = galleryEntitySelect.value;
+      } else {
+        delete galleryEntitySelect.dataset.configuredValue;
+      }
+      maybeFillTitleFromEntity(tab, '_gallery_entity');
+      updateDraft(tab);
+      scheduleAutoSave(tab);
+    });
+    bindLive(galleryPathInput, 'input', 'galleryPath', () => {
+      updateDraft(tab);
+      scheduleAutoSave(tab);
+    });
+    bindLive(galleryMediaInput, 'change', 'galleryMediaFolder', () => {
+      updateDraft(tab);
+      scheduleAutoSave(tab);
+    });
+    bindLive(galleryIntervalInput, 'input', 'galleryInterval', () => {
       updateDraft(tab);
       scheduleAutoSave(tab);
     });
@@ -4570,6 +4607,15 @@ function t(key) {
       }
     } else if (safeType === 18) {
       fd.append('camera_entity', tile.sensor_entity || tile.camera_entity || '');
+    } else if (safeType === 22) {
+      fd.append('gallery_entity',
+        tile.entity_id || tile.gallery_entity || tile.sensor_entity || '');
+      fd.append('gallery_source',
+        (tile.gallery_source !== undefined && tile.gallery_source !== null)
+          ? tile.gallery_source : '0');
+      fd.append('gallery_path', tile.gallery_path || '');
+      fd.append('gallery_media_folder', tile.gallery_media_folder || '');
+      fd.append('gallery_interval', tile.gallery_interval || '10');
     } else if (safeType === 16) {
       fd.append('animation_file', tile.animation_file || tile.scene_alias || '');
       fd.append('animation_fps', tile.animation_fps || tile.image_slideshow_sec || '10');
@@ -10914,6 +10960,187 @@ function loadCameraFields(tab, data) {
       restart.value = '';
       delete restart.dataset.configuredValue;
     }
+  }
+
+  function updateGallerySourceFields(tab) {
+    const source =
+      document.getElementById(tab + '_gallery_source')?.value || '0';
+    const setRowVisible = (el, visible) => {
+      if (!el) return;
+      el.style.display = visible ? '' : 'none';
+      const label = el.previousElementSibling;
+      if (label && label.tagName === 'LABEL') {
+        label.style.display = visible ? '' : 'none';
+      }
+    };
+    setRowVisible(document.getElementById(tab + '_gallery_path'),
+                  source === '0');
+    setRowVisible(document.getElementById(tab + '_gallery_entity'),
+                  source === '1');
+    const mediaControls = document.getElementById(tab + '_gallery_media_controls');
+    if (mediaControls) mediaControls.style.display = source === '2' ? '' : 'none';
+  }
+
+  async function fetchGalleryMediaFolder(contentId) {
+    const start = await fetch('/admin/media_browser?' +
+      new URLSearchParams({browse: contentId}));
+    const initial = await start.json();
+    if (!start.ok) throw new Error(initial.error || 'Unable to browse media');
+    const deadline = Date.now() + 35000;
+    while (Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 250));
+      const response = await fetch('/admin/media_browser?' +
+        new URLSearchParams({token: String(initial.token)}));
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'Unable to browse media');
+      if (data.pending) continue;
+      return data.result;
+    }
+    throw new Error('Home Assistant media browser timed out');
+  }
+
+  function openGalleryMediaBrowser(tab) {
+    const container = document.getElementById(tab + '_gallery_media_browser');
+    const input = document.getElementById(tab + '_gallery_media_folder');
+    if (!container || !input) return;
+    const history = [];
+    let sequence = 0;
+    const browse = async contentId => {
+      const request = ++sequence;
+      container.replaceChildren();
+      const status = document.createElement('div');
+      status.textContent = 'Loading Home Assistant media...';
+      container.appendChild(status);
+      try {
+        const folder = await fetchGalleryMediaFolder(contentId);
+        if (request !== sequence) return;
+        if (!folder || !Array.isArray(folder.children) || !folder.can_expand)
+          throw new Error('The selected media source is not a folder');
+        container.replaceChildren();
+        const title = document.createElement('div');
+        title.textContent = folder.title || 'Media Sources';
+        container.appendChild(title);
+        const sources = document.createElement('button');
+        sources.type = 'button';
+        sources.textContent = 'Sources';
+        sources.addEventListener('click', () => {
+          history.length = 0;
+          browse('');
+        });
+        container.appendChild(sources);
+        if (history.length) {
+          const back = document.createElement('button');
+          back.type = 'button';
+          back.textContent = 'Back';
+          back.addEventListener('click', () => browse(history.pop()));
+          container.appendChild(back);
+        }
+        const choose = document.createElement('button');
+        choose.type = 'button';
+        choose.textContent = 'Use this folder';
+        choose.addEventListener('click', () => {
+          input.value = folder.media_content_id || contentId || 'media-source://';
+          input.dispatchEvent(new Event('change', {bubbles: true}));
+          ++sequence;
+          container.replaceChildren();
+        });
+        container.appendChild(choose);
+        const close = document.createElement('button');
+        close.type = 'button';
+        close.textContent = 'Close';
+        close.addEventListener('click', () => {
+          ++sequence;
+          container.replaceChildren();
+        });
+        container.appendChild(close);
+        const list = document.createElement('div');
+        for (const child of folder.children) {
+          if (!child.can_expand || !child.media_content_id) continue;
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.textContent = child.title || child.media_content_id;
+          button.addEventListener('click', () => {
+            history.push(contentId);
+            browse(child.media_content_id);
+          });
+          list.appendChild(button);
+        }
+        container.appendChild(list);
+      } catch (error) {
+        if (request === sequence)
+          status.textContent = error.message || 'Unable to browse media';
+      }
+    };
+    browse(input.value || '');
+  }
+
+  function loadGalleryFields(tab, data) {
+    const source = document.getElementById(tab + '_gallery_source');
+    if (source) {
+      const value = parseInt(data.gallery_source, 10);
+      source.value = value === 1 || value === 2 ? String(value) : '0';
+    }
+    const path = document.getElementById(tab + '_gallery_path');
+    if (path) path.value = data.gallery_path || '';
+    const mediaFolder = document.getElementById(tab + '_gallery_media_folder');
+    if (mediaFolder) mediaFolder.value = data.gallery_media_folder || '';
+    const interval = document.getElementById(tab + '_gallery_interval');
+    if (interval) {
+      let value = parseInt(data.gallery_interval, 10);
+      if (!(value >= 1 && value <= 86400)) value = 10;
+      interval.value = value;
+    }
+    const entity = document.getElementById(tab + '_gallery_entity');
+    const configured = data.gallery_entity || data.entity_id ||
+      data.sensor_entity || '';
+    if (entity) {
+      if (configured &&
+          !Array.from(entity.options).some(opt => opt.value === configured)) {
+        const option = document.createElement('option');
+        option.value = configured;
+        option.textContent = configured;
+        entity.appendChild(option);
+      }
+      entity.value = configured;
+      if (configured) entity.dataset.configuredValue = configured;
+      else delete entity.dataset.configuredValue;
+    }
+    updateGallerySourceFields(tab);
+  }
+
+  function saveGalleryFields(tab, formData) {
+    const source =
+      document.getElementById(tab + '_gallery_source')?.value || '0';
+    formData.append('gallery_source', source === '1' || source === '2' ? source : '0');
+    formData.append('gallery_path',
+      document.getElementById(tab + '_gallery_path')?.value || '');
+    formData.append('gallery_media_folder',
+      document.getElementById(tab + '_gallery_media_folder')?.value || '');
+    const entity =
+      document.getElementById(tab + '_gallery_entity')?.value || '';
+    formData.append('gallery_entity', entity);
+    formData.append('sensor_entity', entity);
+    let interval = parseInt(
+      document.getElementById(tab + '_gallery_interval')?.value, 10);
+    if (!(interval >= 1 && interval <= 86400)) interval = 10;
+    formData.append('gallery_interval', String(interval));
+  }
+
+  function resetGalleryFields(tab) {
+    const source = document.getElementById(tab + '_gallery_source');
+    if (source) source.value = '0';
+    const path = document.getElementById(tab + '_gallery_path');
+    if (path) path.value = '';
+    const mediaFolder = document.getElementById(tab + '_gallery_media_folder');
+    if (mediaFolder) mediaFolder.value = '';
+    const interval = document.getElementById(tab + '_gallery_interval');
+    if (interval) interval.value = '10';
+    const entity = document.getElementById(tab + '_gallery_entity');
+    if (entity) {
+      entity.value = '';
+      delete entity.dataset.configuredValue;
+    }
+    updateGallerySourceFields(tab);
   }
 
 function loadAnimationFields(tab, data) {

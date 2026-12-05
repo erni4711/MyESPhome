@@ -37,6 +37,10 @@ struct TileData {
   std::string wled_preset_entity;
   std::string wled_restart_entity;
   std::string animation_file;
+  std::string gallery_path;       // SD folder relative to /sdcard
+  std::string gallery_media_folder;  // Home Assistant media-source URI
+  int     gallery_source      = 0;   // 0 = SD folder, 1 = HA image entity, 2 = HA media
+  int     gallery_interval    = 10;  // seconds between slides
   std::string text_value;
   int     text_value_font     = 0;
   int     navigate_target     = 0;
@@ -130,6 +134,26 @@ void register_ha_camera_widget(const std::string &entity_id,
                                lv_obj_t *image,
                                lv_obj_t *status);
 void process_one_ha_camera_frame();
+
+// ── Gallery tile slideshow ────────────────────────────────────────────────
+//
+// tile_widget_build_gallery() registers each gallery tile here. The loop
+// task advances one due slideshow per call to process_one_gallery_slide():
+// an SD card folder, a Home Assistant image entity, or a Media Browser folder.
+// Registration and processing both run on
+// the ESPHome/LVGL loop task; bindings are removed automatically when the
+// image object is deleted (LV_EVENT_DELETE).
+void register_gallery_widget(const std::string &entity_id, int source,
+                             const std::string &sd_path,
+                             const std::string &media_folder, int interval_sec,
+                             lv_obj_t *image, lv_obj_t *status,
+                             lv_obj_t *placeholder_icon);
+void process_one_gallery_slide();
+
+// Decodes a JPEG/PNG/GIF image from memory (hardware JPEG decode when
+// available, software decode otherwise) and displays it on `image`.
+bool display_image_from_memory(lv_obj_t *image, const uint8_t *data,
+                               size_t size);
 void register_ha_switch_widget(const std::string &entity_id, lv_obj_t *switch_obj,
                                lv_obj_t *state_label);
 void register_ha_weather_widget(const std::string &entity_id, lv_obj_t *icon_label,
@@ -179,6 +203,7 @@ static const int TILE_CAMERA   = 18;
 static const int TILE_COVER    = 19;
 static const int TILE_DART     = 20;
 static const int TILE_WLED     = 21;
+static const int TILE_GALLERY  = 22;
 
 // ── Grid geometry (7 × 5, using the configured ESPHome LVGL screen) ──────────
 

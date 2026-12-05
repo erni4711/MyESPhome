@@ -189,6 +189,8 @@ void WebAdminLocal::start_internal() {
       base, this);
   this->server_->add_handler(entity_opts);
 
+  this->server_->add_handler(new web_admin_local::MediaBrowserHandler(base));
+
   // Tiles API (POST saves, GET reads)
   auto* tiles_api = new web_admin_local::ApiTilesHandler(base);
   this->server_->add_handler(tiles_api);

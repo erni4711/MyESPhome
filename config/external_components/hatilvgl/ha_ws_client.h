@@ -52,7 +52,8 @@ void ha_ws_client_request_states();
 // object fields after the generated request id, without surrounding braces.
 // Only one command request may be in flight at a time. Returns the request id,
 // or zero when the command is deferred or could not be sent.
-uint32_t ha_ws_client_send_request(const std::string &json_fields);
+uint32_t ha_ws_client_send_request(const std::string &json_fields,
+                                   bool media_browse = false);
 // Releases the command slot after its result is handled or it times out.
 void ha_ws_client_release_request(uint32_t request_id);
 bool ha_ws_client_is_authenticated();

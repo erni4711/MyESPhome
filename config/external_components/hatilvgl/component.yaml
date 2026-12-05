@@ -21,6 +21,13 @@ files:
   - tile_widget_settings.cpp
   - tile_widget_dart.cpp
   - tile_widget_wled.cpp
+  - tile_widget_gallery.cpp
+  - gallery_gif_decoder.h
+  - gallery_media.cpp
+  - gallery_media.h
+  - gallery_media_json.h
+  - gallery_jpeg.c
+  - gallery_jpeg.h
   - tiles_lvgl.h
   - ha_ws_client.h
   - energy_data.h

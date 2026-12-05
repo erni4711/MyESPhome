@@ -6651,41 +6651,50 @@ static int stbi__gif_info_raw(stbi__context *s, int *x, int *y, int *comp)
    return 1;
 }
 
-static void stbi__out_gif_code(stbi__gif *g, stbi__uint16 code)
+static int stbi__out_gif_code(stbi__gif *g, stbi__uint16 code)
 {
    stbi_uc *p, *c;
    int idx;
+   int count = 0;
+   stbi_uc suffixes[8192];
 
-   // recurse to decode the prefixes, since the linked-list is backwards,
-   // and working backwards through an interleaved image would be nasty
-   if (g->codes[code].prefix >= 0)
-      stbi__out_gif_code(g, g->codes[code].prefix);
-
-   if (g->cur_y >= g->max_y) return;
-
-   idx = g->cur_x + g->cur_y;
-   p = &g->out[idx];
-   g->history[idx / 4] = 1;
-
-   c = &g->color_table[g->codes[code].suffix * 4];
-   if (c[3] > 128) { // don't render transparent pixels;
-      p[0] = c[2];
-      p[1] = c[1];
-      p[2] = c[0];
-      p[3] = c[3];
+   // Bound the dictionary walk instead of using up to 4096 recursive calls.
+   for (;;) {
+      if (code >= 8192 || count >= 8192)
+         return 0;
+      suffixes[count++] = g->codes[code].suffix;
+      if (g->codes[code].prefix < 0) break;
+      code = (stbi__uint16) g->codes[code].prefix;
    }
-   g->cur_x += 4;
 
-   if (g->cur_x >= g->max_x) {
-      g->cur_x = g->start_x;
-      g->cur_y += g->step;
+   while (count > 0) {
+      if (g->cur_y >= g->max_y) return 1;
 
-      while (g->cur_y >= g->max_y && g->parse > 0) {
-         g->step = (1 << g->parse) * g->line_size;
-         g->cur_y = g->start_y + (g->step >> 1);
-         --g->parse;
+      idx = g->cur_x + g->cur_y;
+      p = &g->out[idx];
+      g->history[idx / 4] = 1;
+
+      c = &g->color_table[suffixes[--count] * 4];
+      if (c[3] > 128) { // don't render transparent pixels;
+         p[0] = c[2];
+         p[1] = c[1];
+         p[2] = c[0];
+         p[3] = c[3];
+      }
+      g->cur_x += 4;
+
+      if (g->cur_x >= g->max_x) {
+         g->cur_x = g->start_x;
+         g->cur_y += g->step;
+
+         while (g->cur_y >= g->max_y && g->parse > 0) {
+            g->step = (1 << g->parse) * g->line_size;
+            g->cur_y = g->start_y + (g->step >> 1);
+            --g->parse;
+         }
       }
    }
+   return 1;
 }
 
 static stbi_uc *stbi__process_gif_raster(stbi__context *s, stbi__gif *g)
@@ -6715,7 +6724,16 @@ static stbi_uc *stbi__process_gif_raster(stbi__context *s, stbi__gif *g)
    oldcode = -1;
 
    len = 0;
+#ifdef STBI_GIF_YIELD
+   unsigned int yield_counter = 0;
+#endif
    for(;;) {
+#ifdef STBI_GIF_YIELD
+      if (++yield_counter == 4096) {
+         yield_counter = 0;
+         STBI_GIF_YIELD();
+      }
+#endif
       if (valid_bits < codesize) {
          if (len == 0) {
             len = stbi__get8(s); // start new block
@@ -6758,7 +6776,8 @@ static stbi_uc *stbi__process_gif_raster(stbi__context *s, stbi__gif *g)
             } else if (code == avail)
                return stbi__errpuc("illegal code in raster", "Corrupt GIF");
 
-            stbi__out_gif_code(g, (stbi__uint16) code);
+            if (!stbi__out_gif_code(g, (stbi__uint16) code))
+               return stbi__errpuc("invalid gif dictionary", "Corrupt GIF");
 
             if ((avail & codemask) == 0 && avail <= 0x0FFF) {
                codesize++;
