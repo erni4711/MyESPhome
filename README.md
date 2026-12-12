@@ -41,6 +41,71 @@ A custom [screenshot component](config/components/screenshot/README.md) lets you
 - Voice control integration (Home Assistant voice pipeline)
 - HTTP screenshot endpoint (`/screenshot.png`)
 
+The SD/SPIFFS filesystem browser streams directory pages in 4 KiB PSRAM-backed
+chunks instead of buffering the complete HTML page in internal RAM. This avoids
+internal-heap exhaustion when listing directories with many entries.
+Successful file uploads return to the refreshed directory listing; failures
+remain visible as error responses.
+Select multiple files for sequential upload, or use the listing checkboxes to
+download files together as a streamed, uncompressed ZIP (up to 4 GiB) or delete
+selected items. Batch deletion requires confirmation and includes folder contents.
+Uploads have no fixed application size limit and stream directly to storage;
+insufficient space or other write failures return an error.
+
+### ESP32-P4 10.1-inch framebuffer swapping
+
+Both 10.1-inch board configurations collect LVGL partial draws between
+`on_draw_start` and `on_draw_end` using `main_display.begin_frame()` and
+`main_display.end_frame()`. Updates are copied into the inactive panel framebuffer,
+preserving unchanged pixels, then submitted together at frame end. The driver
+waits for scanout boundaries before reusing the old framebuffer; a swap error or
+timeout marks the display failed rather than writing into an uncertain live buffer.
+Direct draws outside a frame are presented individually. Other LVGL configurations
+using this driver need the same hooks to present a whole LVGL refresh atomically.
+Two RGB565 panel buffers require about 3.9 MiB of PSRAM at 800x1280, excluding
+LVGL and camera buffers. Physical display testing is required to verify tearing
+and refresh performance.
+
+### Gallery image-load diagnostics
+
+Tap a Gallery tile to show its slideshow fullscreen; tap again to return.
+The normal display idle timeout is suspended while fullscreen is open.
+
+Failed Gallery images log their SD path or media URL, the failing stage, and
+the available filesystem, HTTP, decoder, or allocation reason. Allocation
+diagnostics include free PSRAM and its largest contiguous block. URL credentials,
+query strings, and fragments are omitted; SD filenames are preserved.
+These warnings do not change slideshow retries or decoder fallbacks. To diagnose
+a physical-device failure, capture the `Gallery: image load failed` warning and
+the preceding decoder messages before deciding whether to change loading behavior.
+
+On ESP32-P4, HA media-source JPEGs are decoded in the download worker directly
+from the HTTP stream into scaled RGB565 frames. Compressed input buffering is
+limited to a 64 KiB header prefix, avoiding a full-image PSRAM allocation and
+full-resolution RGB intermediates. Streamed JPEGs support up to 32 MiB per file
+and preserve EXIF orientation. PNG/GIF loading and buffered fallback for
+unsupported JPEG headers (including progressive JPEGs) retain the 10 MiB limit.
+Direct HTTP reads do not register the image-append callback, because ESP-IDF
+also emits body events for those reads; consuming both duplicates and corrupts
+the downloaded image. Successful decode/display diagnostics are available at
+DEBUG level.
+PNG/zlib decoder contexts and dynamic-Huffman workspaces use the existing
+PSRAM-backed image allocator instead of the main-task stack. They are released
+on success and failure; allocation failures report `outofmem` through the normal
+Gallery diagnostics without increasing the task stack size.
+ESP32-P4 software PNG decoding reads IDAT chunks directly from the input,
+reconstructs non-interlaced 8/16-bit rows in the inflated buffer when possible,
+and compacts pixels to RGB565 before shrinking the allocation. This avoids a
+second compressed-data copy and overlapping full RGB/RGBA and RGB565 images.
+The inflated source image must still fit in PSRAM; failures include dimensions
+and channel count. PNG file-size limits and other targets are unchanged.
+The bundled software decoder releases progressive JPEG coefficients after IDCT,
+before allocating the final RGB image, reducing peak PSRAM use without changing
+the decoded pixels.
+ESP32-P4 software JPEG fallback writes RGB565 directly through a single RGB row,
+avoiding full-image RGB intermediates and a second framebuffer allocation on
+fragmented PSRAM.
+
 ---
 
 ## ESP32-S3 Sample (`7i-sample.yaml` / `7ib-sample.yaml`)

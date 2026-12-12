@@ -2,7 +2,12 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <unordered_map>
+
+#if SOC_JPEG_DECODE_SUPPORTED
+#define CONFIG_IDF_TARGET_ESP32P4
+#endif
 
 struct lv_obj_t {};
 struct lv_image_dsc_t {
@@ -46,6 +51,14 @@ static stbi_uc *stbi_load_from_memory(const uint8_t *, int, int *w, int *h,
   return static_cast<stbi_uc *>(std::calloc(3, 1));
 }
 static void stbi_image_free(void *p) { std::free(p); }
+static stbi_uc *stbi__jpeg_load_rgb565_from_memory(const uint8_t *, int, int *w, int *h) {
+  ++software_calls; *w = 1; *h = 1;
+  return static_cast<stbi_uc *>(std::calloc(2, 1));
+}
+static stbi_uc *stbi__png_load_rgb565_from_memory(const uint8_t *, int, int *w, int *h) {
+  ++software_calls; *w = 1; *h = 1;
+  return static_cast<stbi_uc *>(std::calloc(2, 1));
+}
 static const char *stbi_failure_reason() { return "test"; }
 static const char *esp_err_to_name(int) { return "test"; }
 
@@ -79,13 +92,21 @@ static bool decode_jpeg_with_rom(const uint8_t *, size_t, uint8_t *, uint32_t) {
 }
 #endif
 
+bool display_image_from_memory(lv_obj_t *, const uint8_t *, size_t,
+                               const char *source_path = nullptr);
+#ifndef GALLERY_FAILURE_DIAGNOSTICS_TEST
+static bool gallery_load_failed(const std::string &, const char *, const std::string &) {
+  std::abort();
+}
+#endif
+
 // FUNCTION_UNDER_TEST
 
 int main() {
   lv_obj_t image;
   const uint8_t gif87[] = {'G','I','F','8','7','a'};
   const uint8_t gif89[] = {'G','I','F','8','9','a'};
-  const uint8_t png[] = {0x89,'P','N','G'};
+  const uint8_t png[] = {0x89,'P','N','G',13,10,26,10};
   const uint8_t jpeg[] = {0xff, 0xd8, 0xff};
   const struct { const uint8_t *data; size_t size; } images[] = {
       {gif87, sizeof(gif87)}, {gif89, sizeof(gif89)}, {png, sizeof(png)}};

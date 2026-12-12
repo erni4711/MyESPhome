@@ -65,6 +65,10 @@ class HATiLvglComponent : public esphome::Component {
     folder_select_ = folder_select;
   }
 
+  void stop_websocket();
+  void start_websocket();
+  bool websocket_running();
+
   void setup() override;
   void loop() override;
 

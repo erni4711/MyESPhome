@@ -213,6 +213,18 @@ void HATiLvglComponent::setup() {
   renderer_start_after_ = esphome::millis() + 5000;
 }
 
+void HATiLvglComponent::stop_websocket() {
+  ha_ws_client_stop();
+}
+
+void HATiLvglComponent::start_websocket() {
+  ha_ws_client_start();
+}
+
+bool HATiLvglComponent::websocket_running() {
+  return ha_ws_client_is_running();
+}
+
 void HATiLvglComponent::loop() {
   if (!hatilvgl_is_api_connected()) return;
   if (esphome::millis() < renderer_start_after_) return;

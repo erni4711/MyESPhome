@@ -1,5 +1,7 @@
 #ifdef USE_ESP32_VARIANT_ESP32P4
 #include <utility>
+#include <cstring>
+#include "esp_cache.h"
 #include "mipi_dsi.h"
 #include "esphome/core/helpers.h"
 
@@ -8,7 +10,7 @@ namespace esphome::mipi_dsi {
 // Maximum bytes to log for init commands (truncated if larger)
 static constexpr size_t MIPI_DSI_MAX_CMD_LOG_BYTES = 64;
 
-static bool notify_refresh_ready(esp_lcd_panel_handle_t panel, esp_lcd_dpi_panel_event_data_t *edata, void *user_ctx) {
+static bool IRAM_ATTR notify_refresh_ready(esp_lcd_panel_handle_t panel, esp_lcd_dpi_panel_event_data_t *edata, void *user_ctx) {
   SemaphoreHandle_t sem = static_cast<SemaphoreHandle_t>(user_ctx);
   BaseType_t need_yield = pdFALSE;
   xSemaphoreGiveFromISR(sem, &need_yield);
@@ -74,7 +76,7 @@ void MipiDsi::setup() {
                                            .dpi_clock_freq_mhz = this->pclk_frequency_,
                                            .pixel_format = pixel_format,
 #endif
-                                           .num_fbs = 1,  // number of frame buffers to allocate
+                                           .num_fbs = 2,
                                            .video_timing =
                                                {
                                                    .h_size = this->width_,
@@ -104,6 +106,15 @@ void MipiDsi::setup() {
     return;
   }
 #endif
+  void *fb0 = nullptr;
+  void *fb1 = nullptr;
+  err = esp_lcd_dpi_panel_get_frame_buffer(this->handle_, 2, &fb0, &fb1);
+  if (err != ESP_OK || fb0 == nullptr || fb1 == nullptr) {
+    this->smark_failed(LOG_STR("Failed to get panel framebuffers"), err != ESP_OK ? err : ESP_ERR_INVALID_STATE);
+    return;
+  }
+  this->framebuffers_[0] = static_cast<uint8_t *>(fb0);
+  this->framebuffers_[1] = static_cast<uint8_t *>(fb1);
   if (this->reset_pin_ != nullptr) {
     this->reset_pin_->setup();
     this->reset_pin_->digital_write(true);
@@ -162,12 +173,16 @@ void MipiDsi::setup() {
         delay(10);
     }
   }
-  this->io_lock_ = xSemaphoreCreateBinary();
+  this->refresh_ready_ = xSemaphoreCreateBinary();
+  if (this->refresh_ready_ == nullptr) {
+    this->smark_failed(LOG_STR("Failed to allocate refresh semaphore"), ESP_ERR_NO_MEM);
+    return;
+  }
   esp_lcd_dpi_panel_event_callbacks_t cbs = {
-      .on_color_trans_done = notify_refresh_ready,
+      .on_frame_buf_complete = notify_refresh_ready,
   };
 
-  err = (esp_lcd_dpi_panel_register_event_callbacks(this->handle_, &cbs, this->io_lock_));
+  err = (esp_lcd_dpi_panel_register_event_callbacks(this->handle_, &cbs, this->refresh_ready_));
   if (err != ESP_OK) {
     this->smark_failed(LOG_STR("Failed to register callbacks"), err);
     return;
@@ -177,6 +192,7 @@ void MipiDsi::setup() {
 }
 
 void MipiDsi::update() {
+  this->begin_frame();
   if (this->auto_clear_enabled_) {
     this->clear();
   }
@@ -189,18 +205,59 @@ void MipiDsi::update() {
   } else {
     this->stop_poller();
   }
-  if (this->buffer_ == nullptr || this->x_low_ > this->x_high_ || this->y_low_ > this->y_high_)
+  if (this->buffer_ == nullptr || this->x_low_ > this->x_high_ || this->y_low_ > this->y_high_) {
+    this->end_frame();
     return;
+  }
   ESP_LOGV(TAG, "x_low %d, y_low %d, x_high %d, y_high %d", this->x_low_, this->y_low_, this->x_high_, this->y_high_);
   int w = this->x_high_ - this->x_low_ + 1;
   int h = this->y_high_ - this->y_low_ + 1;
   this->write_to_display_(this->x_low_, this->y_low_, w, h, this->buffer_, this->x_low_, this->y_low_,
                           this->width_ - w - this->x_low_);
+  this->end_frame();
   // invalidate watermarks
   this->x_low_ = this->width_;
   this->y_low_ = this->height_;
   this->x_high_ = 0;
   this->y_high_ = 0;
+}
+
+void MipiDsi::begin_frame() {
+  if (this->is_failed())
+    return;
+  this->frame_in_progress_ = true;
+}
+
+void MipiDsi::end_frame() {
+  this->frame_in_progress_ = false;
+  if (this->is_failed() || !this->frame_dirty_)
+    return;
+
+  auto *back_buffer = this->framebuffers_[this->front_buffer_index_ ^ 1];
+  const size_t frame_bytes = this->width_ * this->height_ * (3 - this->color_depth_);
+  auto err = esp_cache_msync(back_buffer, frame_bytes,
+                            ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+  if (err != ESP_OK) {
+    this->smark_failed(LOG_STR("Framebuffer cache writeback failed"), err);
+    return;
+  }
+  err = esp_lcd_panel_draw_bitmap(this->handle_, 0, 0, this->width_, this->height_, back_buffer);
+  if (err != ESP_OK) {
+    this->smark_failed(LOG_STR("Framebuffer swap failed"), err);
+    return;
+  }
+
+  // Ignore earlier boundaries. Two subsequent frame ends also cover an ISR
+  // already in flight on the other core when the swap was submitted.
+  xSemaphoreTake(this->refresh_ready_, 0);
+  for (int i = 0; i < 2; i++) {
+    if (xSemaphoreTake(this->refresh_ready_, pdMS_TO_TICKS(1000)) != pdTRUE) {
+      this->smark_failed(LOG_STR("Framebuffer swap refresh timed out"), ESP_ERR_TIMEOUT);
+      return;
+    }
+  }
+  this->front_buffer_index_ ^= 1;
+  this->frame_dirty_ = false;
 }
 
 void MipiDsi::draw_pixels_at(int x_start, int y_start, int w, int h, const uint8_t *ptr, display::ColorOrder order,
@@ -219,27 +276,32 @@ void MipiDsi::draw_pixels_at(int x_start, int y_start, int w, int h, const uint8
 
 void MipiDsi::write_to_display_(int x_start, int y_start, int w, int h, const uint8_t *ptr, int x_offset, int y_offset,
                                 int x_pad) {
-  esp_err_t err = ESP_OK;
-  auto bytes_per_pixel = 3 - this->color_depth_;
-  auto stride = (x_offset + w + x_pad) * bytes_per_pixel;
-  ptr += y_offset * stride + x_offset * bytes_per_pixel;  // skip to the first pixel
-  // x_ and y_offset are offsets into the source buffer, unrelated to our own offsets into the display.
-  if (x_offset == 0 && x_pad == 0) {
-    err = esp_lcd_panel_draw_bitmap(this->handle_, x_start, y_start, x_start + w, y_start + h, ptr);
-    xSemaphoreTake(this->io_lock_, portMAX_DELAY);
-
-  } else {
-    // draw line by line
-    for (int y = 0; y != h; y++) {
-      err = esp_lcd_panel_draw_bitmap(this->handle_, x_start, y + y_start, x_start + w, y + y_start + 1, ptr);
-      if (err != ESP_OK)
-        break;
-      ptr += stride;  // next line
-      xSemaphoreTake(this->io_lock_, portMAX_DELAY);
-    }
+  if (this->is_failed())
+    return;
+  if (ptr == nullptr || this->framebuffers_[0] == nullptr || this->framebuffers_[1] == nullptr ||
+      x_start < 0 || y_start < 0 || w <= 0 || h <= 0 || x_offset < 0 || y_offset < 0 || x_pad < 0 ||
+      static_cast<size_t>(x_start) + w > this->width_ || static_cast<size_t>(y_start) + h > this->height_) {
+    this->smark_failed(LOG_STR("Invalid framebuffer draw"), ESP_ERR_INVALID_ARG);
+    return;
   }
-  if (err != ESP_OK)
-    ESP_LOGE(TAG, "lcd_lcd_panel_draw_bitmap failed: %s", esp_err_to_name(err));
+
+  const size_t bytes_per_pixel = 3 - this->color_depth_;
+  const size_t source_stride = (static_cast<size_t>(x_offset) + w + x_pad) * bytes_per_pixel;
+  const size_t panel_stride = this->width_ * bytes_per_pixel;
+  auto *back_buffer = this->framebuffers_[this->front_buffer_index_ ^ 1];
+  // LVGL only redraws invalidated areas; preserve the rest of the previous frame.
+  if (!this->frame_dirty_)
+    std::memcpy(back_buffer, this->framebuffers_[this->front_buffer_index_], panel_stride * this->height_);
+  ptr += static_cast<size_t>(y_offset) * source_stride + static_cast<size_t>(x_offset) * bytes_per_pixel;
+  auto *destination = back_buffer + static_cast<size_t>(y_start) * panel_stride + x_start * bytes_per_pixel;
+  for (int y = 0; y < h; y++) {
+    std::memcpy(destination, ptr, w * bytes_per_pixel);
+    destination += panel_stride;
+    ptr += source_stride;
+  }
+  this->frame_dirty_ = true;
+  if (!this->frame_in_progress_)
+    this->end_frame();
 }
 
 bool MipiDsi::check_buffer_() {

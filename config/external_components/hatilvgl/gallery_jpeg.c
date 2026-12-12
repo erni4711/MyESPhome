@@ -22,6 +22,8 @@ typedef struct {
   const uint8_t *input;
   size_t size;
   size_t offset;
+  GalleryJpegRead read;
+  void *reader;
   uint8_t *output;
   uint32_t output_width;
   uint32_t source_width;
@@ -43,7 +45,9 @@ static uint32_t gallery_exif_u32(const uint8_t *p, bool little) {
          ((uint32_t) p[2] << 8) | p[3];
 }
 
-static unsigned gallery_jpeg_orientation(const uint8_t *data, size_t size) {
+static unsigned gallery_jpeg_orientation(const uint8_t *data, size_t size,
+                                         bool *complete) {
+  if (complete != NULL) *complete = false;
   if (size < 2 || data[0] != 0xff || data[1] != 0xd8) return 1;
   size_t offset = 2;
   while (offset + 4 <= size) {
@@ -51,13 +55,17 @@ static unsigned gallery_jpeg_orientation(const uint8_t *data, size_t size) {
     while (offset < size && data[offset] == 0xff) ++offset;
     if (offset >= size) return 1;
     const uint8_t marker = data[offset++];
-    if (marker == 0xda || marker == 0xd9) break;
+    if (marker == 0xda || marker == 0xd9) {
+      if (complete != NULL) *complete = true;
+      break;
+    }
     if (marker == 0x01 || (marker >= 0xd0 && marker <= 0xd8)) continue;
     if (offset + 2 > size) return 1;
     const size_t length = ((size_t) data[offset] << 8) | data[offset + 1];
     if (length < 2 || length > size - offset) return 1;
     if (marker == 0xe1 && length >= 16 &&
         memcmp(data + offset + 2, "Exif\0\0", 6) == 0) {
+      if (complete != NULL) *complete = true;
       const uint8_t *tiff = data + offset + 8;
       const size_t tiff_size = length - 8;
       const bool little = tiff[0] == 'I' && tiff[1] == 'I';
@@ -85,6 +93,7 @@ static unsigned gallery_jpeg_orientation(const uint8_t *data, size_t size) {
 
 static size_t gallery_jpeg_input(JDEC *decoder, uint8_t *buffer, size_t size) {
   GalleryJpegContext *ctx = (GalleryJpegContext *) decoder->device;
+  if (ctx->read != NULL) return ctx->read(ctx->reader, buffer, size);
   const size_t available = ctx->size - ctx->offset;
   if (size > available) size = available;
   if (buffer != NULL) memcpy(buffer, ctx->input + ctx->offset, size);
@@ -125,24 +134,19 @@ static int gallery_jpeg_output(JDEC *decoder, void *bitmap, JRECT *rect) {
   return 1;
 }
 
-bool gallery_decode_large_jpeg(const uint8_t *data, size_t size,
-                               uint8_t **pixels, uint32_t *width,
-                               uint32_t *height, int *error) {
+static bool gallery_decode_jpeg(GalleryJpegContext *ctx,
+                                uint8_t **pixels, uint32_t *width,
+                                uint32_t *height, int *error) {
   if (error != NULL) *error = -1;
-  if (data == NULL || size == 0 || pixels == NULL ||
-      width == NULL || height == NULL) return false;
+  if (pixels == NULL || width == NULL || height == NULL) return false;
   *pixels = NULL;
   void *work = heap_caps_malloc(8192, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   if (work == NULL) {
     if (error != NULL) *error = -2;
     return false;
   }
-  GalleryJpegContext ctx = {0};
-  ctx.input = data;
-  ctx.size = size;
-  ctx.orientation = gallery_jpeg_orientation(data, size);
   JDEC decoder = {0};
-  JRESULT result = gallery_jd_prepare(&decoder, gallery_jpeg_input, work, 8192, &ctx);
+  JRESULT result = gallery_jd_prepare(&decoder, gallery_jpeg_input, work, 8192, ctx);
   unsigned scale = 0;
   if (result == JDR_OK) {
     while (scale < 3 &&
@@ -150,19 +154,19 @@ bool gallery_decode_large_jpeg(const uint8_t *data, size_t size,
                1920U * 1088U)
       ++scale;
     for (;;) {
-      ctx.source_width = decoder.width >> scale;
-      ctx.source_height = decoder.height >> scale;
-      *width = ctx.orientation >= 5 ? ctx.source_height : ctx.source_width;
-      *height = ctx.orientation >= 5 ? ctx.source_width : ctx.source_height;
+      ctx->source_width = decoder.width >> scale;
+      ctx->source_height = decoder.height >> scale;
+      *width = ctx->orientation >= 5 ? ctx->source_height : ctx->source_width;
+      *height = ctx->orientation >= 5 ? ctx->source_width : ctx->source_height;
       if (*width == 0 || *height == 0 ||
           (size_t) *width * *height > 1920U * 1088U) {
         result = JDR_PAR;
         break;
       }
-      ctx.output = heap_caps_malloc((size_t) *width * *height * 2,
+      ctx->output = heap_caps_malloc((size_t) *width * *height * 2,
                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-      if (ctx.output != NULL) {
-        ctx.output_width = *width;
+      if (ctx->output != NULL) {
+        ctx->output_width = *width;
         break;
       }
       if (scale == 3) {
@@ -178,11 +182,44 @@ bool gallery_decode_large_jpeg(const uint8_t *data, size_t size,
   heap_caps_free(work);
   if (result != JDR_OK) {
     if (error != NULL) *error = (int) result;
-    heap_caps_free(ctx.output);
+    heap_caps_free(ctx->output);
     return false;
   }
-  *pixels = ctx.output;
+  *pixels = ctx->output;
+  if (error != NULL) *error = 0;
   return true;
+}
+
+bool gallery_decode_large_jpeg(const uint8_t *data, size_t size,
+                               uint8_t **pixels, uint32_t *width,
+                               uint32_t *height, int *error) {
+  if (error != NULL) *error = -1;
+  if (data == NULL || size == 0) return false;
+  GalleryJpegContext ctx = {0};
+  ctx.input = data;
+  ctx.size = size;
+  ctx.orientation = gallery_jpeg_orientation(data, size, NULL);
+  return gallery_decode_jpeg(&ctx, pixels, width, height, error);
+}
+
+bool gallery_decode_jpeg_stream(GalleryJpegRead read, void *context,
+                                const uint8_t *prefix, size_t prefix_size,
+                                uint8_t **pixels, uint32_t *width,
+                                uint32_t *height, int *error) {
+  if (error != NULL) *error = -1;
+  if (read == NULL || prefix == NULL || prefix_size == 0 ||
+      pixels == NULL || width == NULL || height == NULL) return false;
+  *pixels = NULL;
+  bool complete = false;
+  GalleryJpegContext ctx = {0};
+  ctx.orientation = gallery_jpeg_orientation(prefix, prefix_size, &complete);
+  if (!complete) {
+    if (error != NULL) *error = -4;
+    return false;
+  }
+  ctx.read = read;
+  ctx.reader = context;
+  return gallery_decode_jpeg(&ctx, pixels, width, height, error);
 }
 
 #endif

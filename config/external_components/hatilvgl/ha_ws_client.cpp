@@ -24,7 +24,7 @@
 #include <set>
 #include <atomic>
 
-#if 1
+#if 0
 #undef ESP_LOGE
 #undef ESP_LOGD
 #undef ESP_LOGI
@@ -109,7 +109,7 @@ uint8_t* g_queue_storage = nullptr;
 esp_websocket_client_handle_t g_client = nullptr;
 std::string g_url;
 std::string g_token;
-bool g_started = false;
+std::atomic<bool> g_started{false};
 std::atomic<bool> g_authenticated{false};
 std::atomic<bool> g_authenticated_on_loop{false};
 std::atomic<uint32_t> g_command_request_id{0};
@@ -270,9 +270,9 @@ void handle_new_state(const JsonObject& new_state, const char* source) {
 
 void handle_json_document(JsonDocument& doc) {
   const char* type = doc["type"] | "";
-  // ESP_LOGD(TAG, "Received Home Assistant JSON type=%s bare_state=%d",
-  //          type[0] ? type : "(none)",
-  //          doc["entity_id"].is<const char*>() ? 1 : 0);
+  ESP_LOGD(TAG, "Received Home Assistant JSON type=%s bare_state=%d",
+           type[0] ? type : "(none)",
+           doc["entity_id"].is<const char*>() ? 1 : 0);
   // A bare state object (no "type" field) comes from a get_states reply
   // that was streamed as one JSON document per state instead of a single
   // result array. Treat it like any other state update.
@@ -685,7 +685,23 @@ void ha_ws_client_reconfigure() {
   }
   g_started = false;
   ha_ws_client_discard_pending_states();
+  reset_connection_state();
   ha_ws_client_start();
+}
+
+void ha_ws_client_stop() {
+  if (g_client != nullptr) {
+    esp_websocket_client_stop(g_client);
+    esp_websocket_client_destroy(g_client);
+    g_client = nullptr;
+  }
+  g_started = false;
+  reset_connection_state();
+  g_subscribed_id = 0;
+  g_get_states_id = 0;
+  g_last_message_id = 0;
+  ha_ws_client_discard_pending_states();
+  ESP_LOGI(TAG, "Home Assistant websocket client stopped");
 }
 
 void ha_ws_client_set_entity_filter(
@@ -830,6 +846,9 @@ void ha_ws_client_release_request(uint32_t request_id) {
 }
 
 bool ha_ws_client_is_authenticated() { return g_authenticated.load(); }
+bool ha_ws_client_is_running() {
+  return g_started.load() && g_client != nullptr;
+}
 
 // void ha_ws_setuo()
 // {

@@ -1,5 +1,5 @@
 ---
-name: hati-development
+name: HATi
 description: Develop and maintain HATi in MyESPhome, including hatiadmin, hatilvgl, hatifonts, hatidart, hatiserve, tile JSON compatibility, the embedded admin UI, Home Assistant REST/WebSocket integration, ESPHome configuration, builds, and device verification. Use for any HATi feature, bug fix, tile type, admin page, LVGL renderer, storage/API, font, media, animation, dart, or sample configuration change.
 ---
 
@@ -162,8 +162,8 @@ esphome compile config\P4-10-sample2.yaml
 
 Run `esphome config` for YAML or Python schema/codegen changes. Compile for C++,
 component metadata, generated asset, dependency, or cross-component changes.
-Do not erase flash, open device logs, or mutate device data
-unless the user explicitly requests it. Upload firmware via `esphome upload config\P4-10-sample2.yaml --device OTA` automatically if compilation succeeds.
+Do not erase flash, open device logs, upload firmware, or mutate device data
+unless the user explicitly requests it.
 
 ## Focused validation
 

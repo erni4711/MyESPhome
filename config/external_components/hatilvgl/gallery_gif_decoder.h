@@ -17,18 +17,26 @@ class GalleryGifDecoder {
   }
 
   bool initialize(size_t max_pixels) {
+    failure_reason_ = "Invalid or truncated GIF structure";
     if (!validate(max_pixels)) return false;
     frame_count_ = 0;
     transparent_canvas_ = false;
     state_ = static_cast<stbi__gif *>(STBI_MALLOC(sizeof(stbi__gif)));
-    if (state_ == nullptr) return false;
+    if (state_ == nullptr) {
+      failure_reason_ = "Unable to allocate GIF decoder state in PSRAM";
+      return false;
+    }
     std::memset(state_, 0, sizeof(*state_));
     stbi__start_mem(&context_, data_, static_cast<int>(size_));
+    failure_reason_ = "";
     return true;
   }
 
   Result next() {
-    if (state_ == nullptr) return Result::ERROR;
+    if (state_ == nullptr) {
+      failure_reason_ = "GIF decoder is not initialized";
+      return Result::ERROR;
+    }
     const bool first_frame = state_->out == nullptr;
     if (state_->out != nullptr) {
       const int disposal = (state_->eflags >> 2) & 7;
@@ -57,7 +65,10 @@ class GalleryGifDecoder {
     stbi_uc *frame = stbi__gif_load_next(&context_, state_, &components, 4,
                                          nullptr);
     if (frame == reinterpret_cast<stbi_uc *>(&context_)) return Result::END;
-    if (frame == nullptr) return Result::ERROR;
+    if (frame == nullptr) {
+      failure_reason_ = stbi_failure_reason() ? stbi_failure_reason() : "GIF frame decode failed";
+      return Result::ERROR;
+    }
     ++frame_count_;
     if (first_frame) transparent_canvas_ = (state_->eflags & 1) != 0;
     if (first_frame && (state_->eflags & 1) == 0) {
@@ -81,8 +92,10 @@ class GalleryGifDecoder {
   int height() const { return state_->h; }
   int delay_ms() const { return std::max(20, state_->delay); }
   int repeat_count() const { return repeat_count_; }
+  const char *failure_reason() const { return failure_reason_; }
 
  private:
+  const char *failure_reason_ = "";
   void reset() {
     if (state_ == nullptr) return;
     STBI_FREE(state_->out);
@@ -101,8 +114,10 @@ class GalleryGifDecoder {
       return false;
     const unsigned width = data_[6] | (data_[7] << 8);
     const unsigned height = data_[8] | (data_[9] << 8);
-    if (width == 0 || height == 0 || width > max_pixels / height)
+    if (width == 0 || height == 0 || width > max_pixels / height) {
+      failure_reason_ = "GIF dimensions are zero or exceed the pixel limit";
       return false;
+    }
     size_t pos = 13;
     const unsigned flags = data_[10];
     if (flags & 0x80) {

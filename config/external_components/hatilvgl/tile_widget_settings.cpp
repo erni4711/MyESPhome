@@ -7,6 +7,7 @@
 #include <lvgl.h>
 #include <cstdio>
 #include <cstring>
+#include "esphome/core/application.h"
 #include "esphome/core/defines.h"
 #ifdef USE_WIFI
 #include <esp_wifi.h>
@@ -117,6 +118,20 @@ void settings_back_cb(lv_event_t *event) {
   }
 }
 
+void settings_reboot_cb(lv_event_t *event) {
+  if (lv_event_get_code(event) != LV_EVENT_CLICKED) return;
+  lv_obj_t *button = static_cast<lv_obj_t *>(lv_event_get_current_target(event));
+  lv_obj_t *label = lv_obj_get_child(button, 0);
+  if (lv_obj_has_state(button, LV_STATE_CHECKED)) {
+    ESP_LOGI("tile_widget_settings", "Reboot requested from settings");
+    esphome::App.safe_reboot();
+  } else {
+    lv_obj_add_state(button, LV_STATE_CHECKED);
+    lv_label_set_text(label, "Confirm reboot");
+    lv_obj_center(label);
+  }
+}
+
 void settings_slider_cb(lv_event_t *event) {
   if (lv_event_get_code(event) != LV_EVENT_RELEASED) return;
   lv_obj_t *slider = static_cast<lv_obj_t *>(lv_event_get_current_target(event));
@@ -208,12 +223,21 @@ void settings_click_cb(lv_event_t *event) {
 
   lv_obj_t *back = lv_btn_create(overlay);
   lv_obj_set_size(back, 120, 42);
-  lv_obj_align(back, LV_ALIGN_BOTTOM_MID, 0, -8);
+  lv_obj_align(back, LV_ALIGN_BOTTOM_MID, -85, -8);
   lv_obj_add_event_cb(back, settings_back_cb, LV_EVENT_CLICKED, nullptr);
   lv_obj_t *back_label = lv_label_create(back);
   lv_label_set_text(back_label, "Back");
   lv_obj_center(back_label);
   lv_obj_set_style_text_font(back_label, ui_font_for_size(16), 0);
+
+  lv_obj_t *reboot = lv_btn_create(overlay);
+  lv_obj_set_size(reboot, 160, 42);
+  lv_obj_align(reboot, LV_ALIGN_BOTTOM_MID, 85, -8);
+  lv_obj_add_event_cb(reboot, settings_reboot_cb, LV_EVENT_CLICKED, nullptr);
+  lv_obj_t *reboot_label = lv_label_create(reboot);
+  lv_label_set_text(reboot_label, "Reboot");
+  lv_obj_center(reboot_label);
+  lv_obj_set_style_text_font(reboot_label, ui_font_for_size(16), 0);
 }
 
 }  // namespace

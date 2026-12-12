@@ -25,6 +25,7 @@ namespace web_admin_local {
 void ha_ws_client_configure(const std::string &home_assistant_url,
                              const std::string &home_assistant_token);
 void ha_ws_client_reconfigure();
+void ha_ws_client_stop();
 
 // Starts the websocket client (idempotent; a no-op once already started).
 // Does nothing if the Home Assistant URL/token have not been configured.
@@ -57,6 +58,7 @@ uint32_t ha_ws_client_send_request(const std::string &json_fields,
 // Releases the command slot after its result is handled or it times out.
 void ha_ws_client_release_request(uint32_t request_id);
 bool ha_ws_client_is_authenticated();
+bool ha_ws_client_is_running();
 
 // Discards state updates queued for widgets from a previous tile tree.
 void ha_ws_client_discard_pending_states();

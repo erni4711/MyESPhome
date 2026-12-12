@@ -296,25 +296,6 @@ audio_dac:
     i2c_id: bus_a
     address: 0x18
 
-audio_adc:
-  - platform: es7210
-    id: es7210_adc
-    i2c_id: bus_a
-    address: 0x40
-
-microphone:
-  - platform: i2s_audio
-    id: esp32_microphone
-    i2s_audio_id: audio_bus
-    i2s_din_pin: GPIO11
-    sample_rate: 16000
-    bits_per_sample: 16bit
-    adc_type: external
-    on_data:
-       - logger.log:
-           format: "Microphone data received: %d bytes"
-           args: [x.size()]
-
 speaker:
   - platform: i2s_audio
     id: my_speaker
@@ -356,6 +337,15 @@ switch:
     entity_category: config
     pin: GPIO53  # BSP_POWER_AMP_IO
     restore_mode: RESTORE_DEFAULT_ON
+  - platform: template
+    name: HATi WebSocket
+    id: hati_websocket
+    icon: mdi:web
+    lambda: return id(hati_lvgl_component).websocket_running();
+    turn_on_action:
+      - lambda: id(hati_lvgl_component).start_websocket();
+    turn_off_action:
+      - lambda: id(hati_lvgl_component).stop_websocket();
   - platform: template
     name: Antiburn
     id: switch_antiburn
@@ -400,12 +390,6 @@ media_player:
       num_channels: 1
       sample_rate: 48000
     on_announcement:
-      - if:
-          condition:
-            - microphone.is_capturing
-          then:
-            - micro_wake_word.stop
-            - voice_assistant.stop
       - mixer_speaker.apply_ducking:
           id: media_mixing_input
           decibel_reduction: 20
@@ -422,87 +406,19 @@ media_player:
     on_state:
       if:
         condition:
-          and:
-            - not:
-                voice_assistant.is_running:
-            - not:
-                media_player.is_announcing:
+          not:
+            media_player.is_announcing:
         then:
           - mixer_speaker.apply_ducking:
               id: media_mixing_input
               decibel_reduction: 0
               duration: 1.0s
     on_play:
-      - logger.log: "Media player started playing, disabling microphone"
       - switch.turn_on: audio_amplifier
       - delay: 100ms
-      - micro_wake_word.stop
-      - voice_assistant.stop
     on_idle:
       - delay: 100ms
       - switch.turn_off: audio_amplifier
-      - if:
-          condition:
-            not:
-              voice_assistant.is_running:
-          then:
-            - script.execute: start_micro_wake_word
-
-
-# voice assistant enabled
-micro_wake_word:
-  id: my_wake_word
-  vad:
-  models:
-    - model: "okay_nabu"
-  on_wake_word_detected:
-    then:
-      - logger.log: "Wake word detected"
-      - switch.turn_off: switch_antiburn
-      - if:
-          condition: lvgl.is_paused
-          then:
-            - lvgl.resume:
-            - lvgl.widget.redraw:
-      - light.turn_on: display_backlight
-      #- lvgl.page.show: voice_page
-      - voice_assistant.start:
-          wake_word: !lambda return wake_word;
-
-voice_assistant:
-  microphone: esp32_microphone
-  media_player: speaker_media_player
-  micro_wake_word: my_wake_word
-  noise_suppression_level: 2
-  auto_gain: 31dBFS
-  volume_multiplier: 2.0
-  conversation_timeout: 300s
-  on_start:
-    - text_sensor.template.publish:
-        id: voice_spoken_sentence
-        state: ""
-  on_end:
-    # Wait a short amount of time to see if an announcement starts
-    - wait_until:
-        condition:
-          - media_player.is_announcing:
-        timeout: 0.5s
-    # Announcement is finished and the I2S bus is free
-    - wait_until:
-        - and:
-            - not:
-                media_player.is_announcing:
-            - not:
-                media_player.is_playing:
-    - script.execute: start_micro_wake_word
-  on_stt_end:
-    - text_sensor.template.publish:
-        id: voice_spoken_sentence
-        state: !lambda return x;
-  on_client_connected:
-    - script.execute: start_micro_wake_word
-  on_client_disconnected:
-    - script.execute: stop_micro_wake_word
 
 
 
@@ -539,6 +455,7 @@ ota:
   on_begin:
     then:
       - logger.log: "OTA starting: turning display backlight off"
+      - lambda: id(hati_lvgl_component).stop_websocket();
       - switch.turn_off: switch_antiburn
       - light.turn_off: display_backlight
       - output.turn_off: gpio_backlight_pwm
@@ -547,6 +464,7 @@ ota:
   on_end:
     then:
       - logger.log: "OTA finished: turning display backlight on"
+      - lambda: id(hati_lvgl_component).start_websocket();
       - lvgl.resume:
       - output.turn_on: gpio_backlight_pwm
       - light.turn_on: display_backlight
@@ -555,7 +473,7 @@ ota:
       #- switch.turn_on: restart_esp
       
 logger:
-  level: INFO
+  level: WARN
   hardware_uart: UART0
   baud_rate: 115200
 
@@ -607,39 +525,6 @@ api:
 time:
   - platform: homeassistant
     id: homeassistant_time
-script:
-  # - id: time_update
-  #   then:
-  #     - lvgl.label.update:
-  #         id: clock_label
-  #         text:
-  #           time_format: "%H:%M:%S"
-  - id: start_micro_wake_word
-    then:
-      - if:
-          condition:
-            and:
-              - voice_assistant.connected:
-              - not:
-                  voice_assistant.is_running:
-              - not:
-                  media_player.is_announcing:
-              - not:
-                  media_player.is_playing:
-              - not:
-                  micro_wake_word.is_running:
-          then:
-            - logger.log: "Starting wake word detection"
-            - micro_wake_word.start
-  - id: stop_micro_wake_word
-    then:
-      - if:
-          condition:
-            micro_wake_word.is_running:
-          then:
-            - logger.log: "Stopping wake word detection"
-            - micro_wake_word.stop
-
 <<: !include ../common/7i-fonts.yaml
 
 # Battery sensing:
@@ -647,6 +532,25 @@ script:
 # GPIO20 therefore measures two thirds of the actual battery voltage.
 
 sensor:
+  - platform: bme280_i2c
+    address: 0x76
+    temperature:
+      id: bme_temperature
+      name: "BME280 Temperature"
+    pressure:
+      id: bme_pressure
+      name: "BME280 Pressure"
+    humidity:
+      id: bme_humidity
+      name: "BME280 Humidity"
+  # Example configuration entry
+  - platform: sht3xd
+    temperature:
+      name: "Room Temperature"
+    humidity:
+      name: "Room Humidity"
+    address: 0x44
+    update_interval: 60s
   - platform: adc
     id: battery_voltage
     name: "Battery Voltage"
@@ -675,16 +579,16 @@ sensor:
       if (clamped < 3.0f) clamped = 3.0f;
       if (clamped > 4.2f) clamped = 4.2f;
       return (clamped - 3.0f) * 100.0f / 1.2f;
-  - platform: template
-    id: bme_temperature
-    unit_of_measurement: "°C"
-    update_interval: never
-    lambda: return NAN;
-  - platform: template
-    id: bme_humidity
-    unit_of_measurement: "%"
-    update_interval: never
-    lambda: return NAN;
+  # - platform: template
+  #   id: bme_temperature
+  #   unit_of_measurement: "°C"
+  #   update_interval: never
+  #   lambda: return NAN;
+  # - platform: template
+  #   id: bme_humidity
+  #   unit_of_measurement: "%"
+  #   update_interval: never
+  #   lambda: return NAN;
 
 
 text_sensor:
@@ -749,6 +653,10 @@ text_sensor:
 
 lvgl:
   rotation: ${rotation | default("0")}
+  on_draw_start:
+    - lambda: id(main_display).begin_frame();
+  on_draw_end:
+    - lambda: id(main_display).end_frame();
 
   on_swipe_left:
     - lvgl.page.next:

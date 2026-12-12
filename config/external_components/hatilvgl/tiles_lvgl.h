@@ -153,7 +153,7 @@ void process_one_gallery_slide();
 // Decodes a JPEG/PNG/GIF image from memory (hardware JPEG decode when
 // available, software decode otherwise) and displays it on `image`.
 bool display_image_from_memory(lv_obj_t *image, const uint8_t *data,
-                               size_t size);
+                               size_t size, const char *source_path = nullptr);
 void register_ha_switch_widget(const std::string &entity_id, lv_obj_t *switch_obj,
                                lv_obj_t *state_label);
 void register_ha_weather_widget(const std::string &entity_id, lv_obj_t *icon_label,

@@ -66,6 +66,9 @@ class MipiDsi final : public display::Display {
 
   void setup() override;
 
+  void begin_frame();
+  void end_frame();
+
   void draw_pixels_at(int x_start, int y_start, int w, int h, const uint8_t *ptr, display::ColorOrder order,
                       display::ColorBitness bitness, bool big_endian, int x_offset, int y_offset, int x_pad) override;
 
@@ -84,27 +87,31 @@ class MipiDsi final : public display::Display {
   std::vector<GPIOPin *> enable_pins_{};
   size_t width_{};
   size_t height_{};
-  uint16_t hsync_pulse_width_ = 10;
-  uint16_t hsync_back_porch_ = 10;
-  uint16_t hsync_front_porch_ = 20;
-  uint16_t vsync_pulse_width_ = 10;
-  uint16_t vsync_back_porch_ = 10;
-  uint16_t vsync_front_porch_ = 10;
+  uint16_t hsync_pulse_width_ = 20;
+  uint16_t hsync_back_porch_ = 20;
+  uint16_t hsync_front_porch_ = 40;
+  uint16_t vsync_pulse_width_ = 4;
+  uint16_t vsync_back_porch_ = 12;
+  uint16_t vsync_front_porch_ = 30;
   const char *model_{"Unknown"};
   std::vector<uint8_t> init_sequence_{};
-  float pclk_frequency_ = 16;  // in MHz
+  float pclk_frequency_ = 80;  // in MHz
   float lane_bit_rate_{1500};  // in Mbps
   uint8_t lanes_{2};           // 1, 2, 3 or 4 lanes
 
   bool invert_colors_{};
-  display::ColorOrder color_mode_{display::COLOR_ORDER_BGR};
+  display::ColorOrder color_mode_{display::COLOR_ORDER_RGB};
   display::ColorBitness color_depth_;
   uint8_t pixel_mode_{};
 
   esp_lcd_panel_handle_t handle_{};
   esp_lcd_dsi_bus_handle_t bus_handle_{};
   esp_lcd_panel_io_handle_t io_handle_{};
-  SemaphoreHandle_t io_lock_{};
+  SemaphoreHandle_t refresh_ready_{};
+  uint8_t *framebuffers_[2]{};
+  uint8_t front_buffer_index_{0};
+  bool frame_in_progress_{false};
+  bool frame_dirty_{false};
   uint8_t *buffer_{nullptr};
   uint16_t x_low_{1};
   uint16_t y_low_{1};

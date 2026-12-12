@@ -1,4 +1,5 @@
 #include "hatiserve.h"
+#include "zip_stream.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -8,6 +9,8 @@
 #include <cerrno>
 #include <cstring>
 #include <cstdlib>
+#include <cstdarg>
+#include <memory>
 #include <vector>
 
 #include "esphome/core/log.h"
@@ -27,7 +30,90 @@ namespace hatiserve {
 
 static const char *const TAG = "hatiserve";
 static constexpr size_t FILE_STREAM_BUFFER_SIZE = 16 * 1024;
-static constexpr size_t MAX_UPLOAD_SIZE = 512 * 1024;
+
+class DirectoryResponse {
+ public:
+  explicit DirectoryResponse(httpd_req_t *request) : request_(request) {
+    buffer_ = static_cast<char *>(heap_caps_malloc(
+        BUFFER_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (buffer_ == nullptr) {
+      ESP_LOGE(TAG, "Unable to allocate directory response buffer");
+      failed_ = true;
+    }
+  }
+
+  ~DirectoryResponse() { heap_caps_free(buffer_); }
+  DirectoryResponse(const DirectoryResponse &) = delete;
+  DirectoryResponse &operator=(const DirectoryResponse &) = delete;
+
+  bool failed() const { return failed_; }
+
+  void print(const char *text) {
+    size_t remaining = std::strlen(text);
+    while (!failed_ && remaining > 0) {
+      const size_t count = std::min(remaining, BUFFER_SIZE - used_);
+      std::memcpy(buffer_ + used_, text, count);
+      used_ += count;
+      text += count;
+      remaining -= count;
+      if (used_ == BUFFER_SIZE) flush();
+    }
+  }
+
+  void printf(const char *format, ...) {
+    if (failed_) return;
+    va_list args;
+    va_start(args, format);
+    va_list measure;
+    va_copy(measure, args);
+    const int length = vsnprintf(nullptr, 0, format, measure);
+    va_end(measure);
+    if (length < 0) {
+      ESP_LOGE(TAG, "Unable to format directory response");
+      failed_ = true;
+    } else {
+      char *text = static_cast<char *>(heap_caps_malloc(
+          static_cast<size_t>(length) + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+      if (text == nullptr) {
+        ESP_LOGE(TAG, "Unable to allocate directory response formatting buffer");
+        failed_ = true;
+      } else {
+        vsnprintf(text, static_cast<size_t>(length) + 1, format, args);
+        print(text);
+        heap_caps_free(text);
+      }
+    }
+    va_end(args);
+  }
+
+  bool finish() {
+    flush();
+    if (failed_) return false;
+    const esp_err_t error = httpd_resp_send_chunk(request_, nullptr, 0);
+    if (error != ESP_OK) {
+      ESP_LOGW(TAG, "Unable to finish directory response: %s", esp_err_to_name(error));
+      failed_ = true;
+    }
+    return !failed_;
+  }
+
+ private:
+  void flush() {
+    if (failed_ || used_ == 0) return;
+    const esp_err_t error = httpd_resp_send_chunk(request_, buffer_, used_);
+    if (error != ESP_OK) {
+      ESP_LOGW(TAG, "Unable to stream directory response: %s", esp_err_to_name(error));
+      failed_ = true;
+    }
+    used_ = 0;
+  }
+
+  static constexpr size_t BUFFER_SIZE = 4096;
+  httpd_req_t *request_;
+  char *buffer_ = nullptr;
+  size_t used_ = 0;
+  bool failed_ = false;
+};
 
 template <typename T>
 struct PsramAllocator {
@@ -140,6 +226,25 @@ void HATiServe::handleRequest(AsyncWebServerRequest *request) {
     request->send(503, "text/plain", "SPIFFS is not mounted");
     return;
   }
+  if (request->method() == HTTP_POST && request->hasParam("download")) {
+    // Raw ZIP selections are processed by handleBody(), before this callback.
+    if (zip_body_request_ != request) {
+      ESP_LOGW(TAG, "Rejected missing or unsupported ZIP selection body");
+      request->send(400, "text/plain", "Invalid file selection body");
+    }
+    return;
+  }
+  if (request->method() == HTTP_POST && request->hasParam("upload") && request->hasParam("empty")) {
+    const std::string name = request->getParam("empty")->value().c_str();
+    if (name.empty() || name == "." || name.find('/') != std::string::npos ||
+        !safe_relative_path(name)) {
+      ESP_LOGW(TAG, "Rejected invalid empty upload filename");
+      request->send(400, "text/plain", "Invalid upload filename");
+      return;
+    }
+    this->handleUpload(request, name, 0, nullptr, 0, true);
+    return;
+  }
   const bool delete_request =
       request->method() == HTTP_DELETE ||
       (request->method() == HTTP_POST && request->hasParam("delete"));
@@ -220,12 +325,14 @@ void HATiServe::handleRequest(AsyncWebServerRequest *request) {
 void HATiServe::handleUpload(AsyncWebServerRequest *request,
                              const std::string &filename, size_t index,
                              uint8_t *data, size_t len, bool final) {
-  if (request == nullptr || filename.empty() || !safe_relative_path(filename)) {
+  if (request == nullptr) return;
+  if (filename.empty() || !safe_relative_path(filename)) {
     ESP_LOGW(TAG, "Rejected unsafe upload filename");
     if (final && upload_file_ != nullptr) {
       fclose(upload_file_);
       upload_file_ = nullptr;
     }
+    request->send(400, "text/plain", "Invalid upload filename");
     return;
   }
   std::string url;
@@ -244,6 +351,7 @@ void HATiServe::handleUpload(AsyncWebServerRequest *request,
   while (!directory.empty() && directory.back() == '/') directory.pop_back();
   if (!safe_relative_path(directory)) {
     ESP_LOGW(TAG, "Rejected unsafe upload directory");
+    request->send(400, "text/plain", "Invalid upload directory");
     return;
   }
   const std::string path = mount_path + "/" +
@@ -251,7 +359,6 @@ void HATiServe::handleUpload(AsyncWebServerRequest *request,
   if (index == 0) {
     if (upload_file_ != nullptr) fclose(upload_file_);
     upload_path_ = path;
-    upload_size_ = 0;
     upload_file_ = fopen(path.c_str(), "wb");
     if (upload_file_ == nullptr) {
       ESP_LOGW(TAG, "Unable to open upload destination %s: %s",
@@ -262,29 +369,161 @@ void HATiServe::handleUpload(AsyncWebServerRequest *request,
     ESP_LOGI(TAG, "Upload started: %s", path.c_str());
   }
   if (upload_file_ == nullptr) return;
-  if (len > MAX_UPLOAD_SIZE - std::min(upload_size_, MAX_UPLOAD_SIZE)) {
-    ESP_LOGW(TAG, "Upload exceeds %u byte limit: %s",
-             static_cast<unsigned>(MAX_UPLOAD_SIZE), path.c_str());
-    fclose(upload_file_);
-    upload_file_ = nullptr;
-    remove(path.c_str());
-    request->send(413, "text/plain", "File is too large");
-    return;
-  }
   if (len > 0 && fwrite(data, 1, len, upload_file_) != len) {
     ESP_LOGW(TAG, "Upload write failed: %s", path.c_str());
     if (upload_file_ != nullptr) {
       fclose(upload_file_);
       upload_file_ = nullptr;
     }
-    upload_size_ += len;
+    request->send(500, "text/plain", "Unable to write uploaded file");
     return;
   }
   if (final) {
-    fclose(upload_file_);
+    const int close_result = fclose(upload_file_);
     upload_file_ = nullptr;
+    if (close_result != 0) {
+      ESP_LOGW(TAG, "Unable to finish uploaded file: %s", std::strerror(errno));
+      request->send(500, "text/plain", "Unable to finish uploaded file");
+      return;
+    }
     ESP_LOGI(TAG, "Upload complete: %s", path.c_str());
-    request->send(200, "text/plain", "Uploaded");
+    if (request->hasParam("upload"))
+      request->send(200, "text/plain", "");
+    else
+      request->redirect(url);
+  }
+}
+
+void HATiServe::handleBody(AsyncWebServerRequest *request, uint8_t *data, size_t len,
+                          size_t index, size_t total) {
+  if (request == nullptr || !request->hasParam("download")) return;
+  if (index == 0) {
+    zip_body_request_ = request;
+    request->onDisconnect([this, request] {
+      if (zip_body_request_ == request) {
+        heap_caps_free(zip_selection_);
+        zip_selection_ = nullptr;
+        zip_body_request_ = nullptr;
+      }
+    });
+    if (total == 0 || total > 512 * 256) {
+      ESP_LOGW(TAG, "ZIP selection exceeds the request size limit");
+      request->send(413, "text/plain", "File selection is too large");
+      return;
+    }
+    zip_selection_ = static_cast<uint8_t *>(heap_caps_malloc(
+        total, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (zip_selection_ == nullptr) {
+      ESP_LOGE(TAG, "Unable to allocate ZIP selection buffer");
+      request->send(503, "text/plain", "Not enough memory for file selection");
+      return;
+    }
+  }
+  if (zip_selection_ == nullptr) return;
+  if (index > total || len > total - index) {
+    ESP_LOGW(TAG, "Rejected invalid ZIP selection body");
+    request->send(400, "text/plain", "Invalid file selection");
+    return;
+  }
+  std::memcpy(zip_selection_ + index, data, len);
+  if (index + len != total) return;
+  std::string url;
+  if (!request_url(request, &url)) {
+    request->send(503, "text/plain", "Unable to allocate URL buffer");
+    return;
+  }
+  const std::string sd_prefix = this->prefix(this->sd_prefix_);
+  const bool is_sd = url == sd_prefix || url.starts_with(sd_prefix + "/");
+  const std::string selected_prefix = is_sd ? sd_prefix : this->prefix(this->spiffs_prefix_);
+  const std::string mount_path = is_sd ? "/sdcard" : "/spiffs";
+  if (!is_sd && !esphome::spiffs::ensure_mounted()) {
+    ESP_LOGW(TAG, "SPIFFS is unavailable for ZIP download");
+    request->send(503, "text/plain", "SPIFFS is not mounted");
+    return;
+  }
+  this->serve_zip(request, url, selected_prefix, mount_path,
+                   reinterpret_cast<const char *>(zip_selection_), total);
+}
+
+void HATiServe::serve_zip(AsyncWebServerRequest *request, const std::string &url,
+                         const std::string &url_prefix, const std::string &mount_path,
+                         const char *selection, size_t selection_size) const {
+  const size_t count = std::count(selection, selection + selection_size, '\0');
+  std::string relative = url.substr(url_prefix.size());
+  while (!relative.empty() && relative.front() == '/') relative.erase(relative.begin());
+  while (!relative.empty() && relative.back() == '/') relative.pop_back();
+  if (count < 1 || count > 512 || selection[selection_size - 1] != '\0' ||
+      !safe_relative_path(relative)) {
+    ESP_LOGW(TAG, "Rejected invalid ZIP selection");
+    request->send(400, "text/plain", "Invalid file selection");
+    return;
+  }
+  const std::string directory = mount_path + (relative.empty() ? "" : "/" + relative);
+  const auto free_memory = [](void *memory) { heap_caps_free(memory); };
+  std::unique_ptr<ZipEntry, decltype(free_memory)> entries(
+      static_cast<ZipEntry *>(heap_caps_malloc(count * sizeof(ZipEntry),
+                                               MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)),
+      free_memory);
+  std::unique_ptr<uint8_t, decltype(free_memory)> buffer(
+      static_cast<uint8_t *>(heap_caps_malloc(FILE_STREAM_BUFFER_SIZE,
+                                               MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)),
+      free_memory);
+  if (!entries || !buffer) {
+    ESP_LOGE(TAG, "Unable to allocate ZIP streaming buffers");
+    request->send(503, "text/plain", "Not enough memory to download selected files");
+    return;
+  }
+  uint64_t archive_size = 22;
+  const char *cursor = selection;
+  for (size_t i = 0; i < count; ++i) {
+    const std::string name = cursor;
+    cursor += name.size() + 1;
+    if (name.empty() || name.size() >= sizeof(ZipEntry::name) ||
+        name.find('/') != std::string::npos || !safe_relative_path(name) || name == ".") {
+      ESP_LOGW(TAG, "Rejected invalid ZIP filename");
+      request->send(400, "text/plain", "Invalid filename in selection");
+      return;
+    }
+    struct stat info {};
+    if (stat((directory + "/" + name).c_str(), &info) != 0 ||
+        !S_ISREG(info.st_mode) || info.st_size < 0) {
+      ESP_LOGW(TAG, "ZIP selection contains an unavailable or non-regular file");
+      request->send(400, "text/plain", "Select existing files only, not folders");
+      return;
+    }
+    archive_size += static_cast<uint64_t>(info.st_size) + 92 + 2 * name.size();
+    if (archive_size > UINT32_MAX) {
+      ESP_LOGW(TAG, "ZIP selection exceeds the 4 GiB archive limit");
+      request->send(413, "text/plain", "Selected files exceed the ZIP size limit");
+      return;
+    }
+    auto &entry = entries.get()[i];
+    std::memcpy(entry.name, name.c_str(), name.size() + 1);
+    entry.size = static_cast<uint32_t>(info.st_size);
+  }
+  httpd_req_t *http_request = static_cast<httpd_req_t *>(*request);
+  httpd_resp_set_type(http_request, "application/zip");
+  httpd_resp_set_hdr(http_request, "Content-Disposition", "attachment; filename=\"files.zip\"");
+  httpd_resp_set_hdr(http_request, "Cache-Control", "no-store");
+  StoredZipWriter writer([](void *context, const uint8_t *data, size_t size) {
+    return httpd_resp_send_chunk(static_cast<httpd_req_t *>(context),
+                                 reinterpret_cast<const char *>(data), size) == ESP_OK;
+  }, http_request);
+  bool success = true;
+  for (size_t i = 0; i < count && success; ++i) {
+    FILE *file = fopen((directory + "/" + entries.get()[i].name).c_str(), "rb");
+    if (file == nullptr) {
+      success = false;
+    } else {
+      success = writer.add(entries.get()[i], file, buffer.get(), FILE_STREAM_BUFFER_SIZE);
+      if (fclose(file) != 0) success = false;
+    }
+  }
+  if (success) success = writer.finish(entries.get(), static_cast<size_t>(count));
+  if (success) success = httpd_resp_send_chunk(http_request, nullptr, 0) == ESP_OK;
+  if (!success) {
+    ESP_LOGW(TAG, "ZIP download failed: file changed, read failed, or connection was lost");
+    httpd_sess_trigger_close(http_request->handle, httpd_req_to_sockfd(http_request));
   }
 }
 
@@ -367,9 +606,16 @@ void HATiServe::serve_root(AsyncWebServerRequest *request, const std::string &ur
       #endif
     }
 
-    AsyncResponseStream *response = request->beginResponseStream("text/html; charset=utf-8");
-    response->addHeader("Cache-Control", "no-store");
-    const std::string escaped_url = html_escape(url);
+    httpd_req_t *http_request = static_cast<httpd_req_t *>(*request);
+    DirectoryResponse stream(http_request);
+    if (stream.failed()) {
+      request->send(503, "text/plain", "Unable to allocate directory response buffer");
+      return;
+    }
+    httpd_resp_set_type(http_request, "text/html; charset=utf-8");
+    httpd_resp_set_hdr(http_request, "Cache-Control", "no-store");
+    DirectoryResponse *response = &stream;
+    const std::string escaped_url = html_escape(url_encode_path(url));
     response->print(
         "<!doctype html><html><head><meta charset=\"utf-8\">"
         "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
@@ -413,49 +659,121 @@ void HATiServe::serve_root(AsyncWebServerRequest *request, const std::string &ur
     }
     response->printf("</section><section class=\"toolbar\">"
                      "<form method=\"post\" enctype=\"multipart/form-data\" action=\"%s\">"
-                     "<input type=\"file\" name=\"file\" required><button>Upload file</button></form>"
+                     "<input type=\"file\" name=\"file\" multiple required><button>Upload files</button></form>"
                      "<form method=\"post\" action=\"%s\">"
                      "<input name=\"mkdir\" placeholder=\"New folder\" required>"
-                     "<button class=\"secondary\">Create folder</button></form></section><section>",
+                     "<button class=\"secondary\">Create folder</button></form>"
+                     "<label><input id=\"select-all\" type=\"checkbox\" onchange=\"selectAll(this.checked)\"> Select all</label>"
+                     "<button type=\"button\" class=\"secondary\" onclick=\"downloadSelected()\">Download selected (ZIP)</button>"
+                     "<button type=\"button\" class=\"danger\" onclick=\"deleteSelected()\">Delete selected</button>"
+                     "<span id=\"operation-status\" role=\"status\"></span></section><section>",
                      escaped_url.c_str(), escaped_url.c_str());
     if (!relative.empty()) {
       const auto slash = relative.find_last_of('/');
       const std::string parent = slash == std::string::npos ? "" : relative.substr(0, slash);
       response->printf("<div class=\"entry\"><div class=\"icon\">&lt;-</div><a class=\"name\" href=\"%s%s\">Parent folder</a>"
                        "<div class=\"kind\">Directory</div><div class=\"size\">..</div></div>",
-                       url_prefix.c_str(), parent.empty() ? "/" : ("/" + parent).c_str());
+                       html_escape(url_encode_path(url_prefix)).c_str(),
+                       parent.empty() ? "/" : html_escape(url_encode_path("/" + parent)).c_str());
     }
     for (const auto &name : names) {
+      if (response->failed()) break;
       const std::string href = url + (url.back() == '/' ? "" : "/") + name;
       struct stat entry_info {};
       const bool exists = stat((path + "/" + name).c_str(), &entry_info) == 0;
       const bool is_directory = exists && S_ISDIR(entry_info.st_mode);
-      const std::string escaped_href = html_escape(href);
+      const std::string escaped_href = html_escape(url_encode_path(href));
       const std::string escaped_name = html_escape(name);
       const char *icon = is_directory ? "&#128193;" : "&#128196;";
       const char *kind = is_directory ? "Directory" : "File";
       const std::string size = is_directory || !exists
                                    ? "--"
                                    : format_bytes(static_cast<uint64_t>(entry_info.st_size));
-      response->printf("<div class=\"entry\"><div class=\"icon\">%s</div>"
+      response->printf("<div class=\"entry\"><div class=\"icon\">"
+                       "<input type=\"checkbox\" class=\"selection\" data-name=\"%s\" data-url=\"%s\" data-file=\"%s\">%s</div>"
                        "<a class=\"name\" href=\"%s\">%s%s</a><div class=\"kind\">%s</div>"
                        "<div class=\"actions\"><span class=\"size\">%s</span>"
-                       "<button class=\"secondary\" onclick=\"renameEntry('%s');return false\">Rename</button>"
-                       "<button class=\"danger\" onclick=\"removeEntry('%s');return false\">Delete</button>"
+                       "<button class=\"secondary\" data-url=\"%s\" onclick=\"renameEntry(this.dataset.url);return false\">Rename</button>"
+                       "<button class=\"danger\" data-url=\"%s\" onclick=\"removeEntry(this.dataset.url);return false\">Delete</button>"
                        "</div></div>",
+                       escaped_name.c_str(), escaped_href.c_str(), is_directory ? "0" : "1",
                        icon, escaped_href.c_str(), escaped_name.c_str(),
                        is_directory ? "/" : "", kind, size.c_str(),
                        escaped_href.c_str(), escaped_href.c_str());
     }
-    response->print("</section><script>"
-                    "async function removeEntry(u){if(confirm('Delete this item?')){"
-                    "const r=await fetch(u+'?delete=1',{method:'POST'});"
-                    "if(r.ok)location.reload();else alert(await r.text());}}"
-                    "async function renameEntry(u){const n=prompt('New path relative to filesystem root:');"
-                    "if(n){const r=await fetch(u+'?rename='+encodeURIComponent(n),{method:'POST'});"
-                    "if(r.ok)location.reload();else alert(await r.text());}}"
-                    "</script>");
-    request->send(response);
+    response->print(R"JS(</section><script>
+let operationBusy=false;
+const statusText=text=>document.getElementById('operation-status').textContent=text;
+const selected=()=>Array.from(document.querySelectorAll('.selection:checked'));
+function selectAll(checked){document.querySelectorAll('.selection').forEach(item=>item.checked=checked);}
+async function checkedFetch(url,options){
+  const response=await fetch(url,options);
+  if(!response.ok)throw new Error(await response.text()||'HTTP '+response.status);
+  return response;
+}
+async function runOperation(action){
+  if(operationBusy)return;
+  operationBusy=true;
+  const controls=Array.from(document.querySelectorAll('button,input')).map(control=>[control,control.disabled]);
+  controls.forEach(([control])=>control.disabled=true);
+  try{await action();}catch(error){statusText('Failed: '+error.message);alert(error.message);}
+  finally{controls.forEach(([control,disabled])=>control.disabled=disabled);operationBusy=false;}
+}
+document.querySelector('form[enctype]').addEventListener('submit',async event=>{
+  event.preventDefault();
+  const files=Array.from(event.currentTarget.querySelector('input[type=file]').files);
+  if(!files.length)return;
+  await runOperation(async()=>{
+    for(let i=0;i<files.length;i++){
+      statusText('Uploading '+(i+1)+' / '+files.length);
+      const body=files[i].size===0?new URLSearchParams({empty:files[i].name}):new FormData();
+      if(files[i].size!==0)body.append('file',files[i]);
+      await checkedFetch(location.pathname+'?upload=1',{method:'POST',body});
+    }
+    location.reload();
+  });
+});
+async function downloadSelected(){
+  const items=selected();
+  if(!items.length){alert('Select files to download.');return;}
+  if(items.some(item=>item.dataset.file!=='1')){alert('ZIP downloads support files only. Deselect folders.');return;}
+  await runOperation(async()=>{
+    statusText('Downloading '+items.length+' files');
+    const body=new Blob([items.map(item=>item.dataset.name).join('\0')+'\0'],{type:'application/octet-stream'});
+    const response=await checkedFetch(location.pathname+'?download=1',{method:'POST',body});
+    const blob=await response.blob();const url=URL.createObjectURL(blob);
+    const link=document.createElement('a');link.href=url;link.download='files.zip';
+    document.body.appendChild(link);link.click();link.remove();
+    setTimeout(()=>URL.revokeObjectURL(url),60000);
+    statusText('ZIP download ready');
+  });
+}
+async function deleteSelected(){
+  const items=selected();
+  if(!items.length){alert('Select items to delete.');return;}
+  if(!confirm('Delete '+items.length+' selected items? Selected folders and all their contents will also be deleted.'))return;
+  await runOperation(async()=>{
+    for(let i=0;i<items.length;i++){
+      statusText('Deleting '+(i+1)+' / '+items.length);
+      await checkedFetch(items[i].dataset.url+'?delete=1',{method:'POST'});
+      items[i].closest('.entry').remove();
+    }
+    location.reload();
+  });
+}
+async function removeEntry(url){
+  if(confirm('Delete this item?'))await runOperation(async()=>{
+    await checkedFetch(url+'?delete=1',{method:'POST'});location.reload();
+  });
+}
+async function renameEntry(url){
+  const name=prompt('New path relative to filesystem root:');
+  if(name)await runOperation(async()=>{
+    await checkedFetch(url+'?rename='+encodeURIComponent(name),{method:'POST'});location.reload();
+  });
+}
+</script>)JS");
+    response->finish();
     return;
   }
 
@@ -521,6 +839,21 @@ std::string HATiServe::html_escape(const std::string &value) {
   return result;
 }
 
+std::string HATiServe::url_encode_path(const std::string &value) {
+  static constexpr char HEX[] = "0123456789ABCDEF";
+  std::string result;
+  for (const unsigned char ch : value) {
+    if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+        (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.' || ch == '~' || ch == '/') {
+      result += static_cast<char>(ch);
+    } else {
+      result += '%';
+      result += HEX[ch >> 4];
+      result += HEX[ch & 0x0f];
+    }
+  }
+  return result;
+}
 std::string HATiServe::mime_type(const std::string &path) {
   const auto dot = path.find_last_of('.');
   if (dot == std::string::npos) return "application/octet-stream";
