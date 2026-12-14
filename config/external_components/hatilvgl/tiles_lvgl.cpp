@@ -77,6 +77,22 @@ static std::string home_assistant_token;
 static std::vector<std::string> pending_rest_entities;
 static size_t next_rest_entity = 0;
 static uint32_t rest_request_generation = 0;
+static size_t rest_requests_in_flight = 0;
+static int64_t rest_retry_after_us = 0;
+static std::set<std::string> initial_pending_entities;
+enum class FolderFramePhase { READY, WAITING_FOR_DATA, WAITING_FOR_DRAW };
+static FolderFramePhase folder_frame_phase = FolderFramePhase::READY;
+static int64_t folder_wait_log_us = 0;
+
+bool hatilvgl_folder_frame_blocked() {
+  return folder_frame_phase != FolderFramePhase::READY;
+}
+
+void hatilvgl_folder_frame_rendered() {
+  if (folder_frame_phase == FolderFramePhase::WAITING_FOR_DRAW)
+    folder_frame_phase = FolderFramePhase::READY;
+}
+
 float hourly_weather_temperature[48] = {};
 long hourly_weather_timestamp[48] = {};
 bool hourly_weather_valid[48] = {};
@@ -231,6 +247,8 @@ struct RestResult {
   std::string entity_id;
   JsonDocument state;
   uint32_t generation = 0;
+  bool success = false;
+  int http_status = 0;
 
   RestResult() : state(ha_psram_json_allocator()) {}
 };
@@ -347,7 +365,7 @@ esp_err_t ha_state_http_event_handler(esp_http_client_event_t *event) {
 }
 
 bool perform_ha_entity_state_rest(const RestRequest &request,
-                                  JsonDocument &state) {
+                                  JsonDocument &state, int &http_status) {
   RestResponse response;
   if (response.data == nullptr) {
     ESP_LOGW(TAG, "Unable to allocate REST response buffer in PSRAM for %s",
@@ -372,6 +390,7 @@ bool perform_ha_entity_state_rest(const RestRequest &request,
   esp_http_client_set_header(client, "Accept", "application/json");
   const esp_err_t result = esp_http_client_perform(client);
   const int status = esp_http_client_get_status_code(client);
+  http_status = status;
   esp_http_client_cleanup(client);
   if (result != ESP_OK || status < 200 || status >= 300) {
     ESP_LOGW(TAG, "REST state request failed for %s (status=%d, error=%s)",
@@ -398,8 +417,8 @@ void ha_entity_state_rest_worker(void *) {
     auto *result = new RestResult();
     result->entity_id = request->entity_id;
     result->generation = request->generation;
-    if (perform_ha_entity_state_rest(*request, result->state) &&
-        xQueueSend(rest_result_queue, &result, portMAX_DELAY) == pdTRUE) {
+    result->success = perform_ha_entity_state_rest(*request, result->state, result->http_status);
+    if (xQueueSend(rest_result_queue, &result, portMAX_DELAY) == pdTRUE) {
       delete request;
       continue;
     }
@@ -443,6 +462,14 @@ void schedule_ha_entity_states_rest_for_folder(int folder_id) {
   add_ha_entities_on_folder(pending_rest_entities, folder_id);
   next_rest_entity = 0;
   ++rest_request_generation;
+  rest_requests_in_flight = 0;
+  rest_retry_after_us = 0;
+  initial_pending_entities.clear();
+  if (folder_frame_phase == FolderFramePhase::WAITING_FOR_DATA)
+    initial_pending_entities.insert(pending_rest_entities.begin(), pending_rest_entities.end());
+  if (!initial_pending_entities.empty() &&
+      (home_assistant_url.empty() || home_assistant_token.empty()))
+    ESP_LOGW(TAG, "Waiting for initial folder states, but Home Assistant is not configured");
 }
 
 void process_one_ha_entity_state_rest() {
@@ -450,15 +477,32 @@ void process_one_ha_entity_state_rest() {
 
   RestResult *result = nullptr;
   while (xQueueReceive(rest_result_queue, &result, 0) == pdTRUE) {
-    if (result != nullptr && result->generation == rest_request_generation &&
-        g_tiles_renderer != nullptr) {
-      g_tiles_renderer->apply_ha_entity_state(result->state);
+    if (result != nullptr && result->generation == rest_request_generation) {
+      if (rest_requests_in_flight > 0) --rest_requests_in_flight;
+      if (result->success && g_tiles_renderer != nullptr)
+        g_tiles_renderer->apply_ha_entity_state(result->state);
+      else if (result->http_status == 404 &&
+               (result->entity_id == "sensor.owm_onecall_daily" ||
+                result->entity_id == "sensor.owm_onecall_hourly"))
+        initial_pending_entities.erase(result->entity_id);
     }
     delete result;
   }
 
   for (;;)
   {
+    if (next_rest_entity >= pending_rest_entities.size() &&
+        rest_requests_in_flight == 0 && !initial_pending_entities.empty() &&
+        folder_frame_phase == FolderFramePhase::WAITING_FOR_DATA) {
+      const int64_t now = esp_timer_get_time();
+      if (rest_retry_after_us == 0) {
+        rest_retry_after_us = now + 3000000;
+      } else if (now >= rest_retry_after_us) {
+        pending_rest_entities.assign(initial_pending_entities.begin(), initial_pending_entities.end());
+        next_rest_entity = 0;
+        rest_retry_after_us = 0;
+      }
+    }
 
     if (home_assistant_url.empty() || home_assistant_token.empty() ||
     next_rest_entity >= pending_rest_entities.size() ||
@@ -475,8 +519,10 @@ void process_one_ha_entity_state_rest() {
     request->generation = rest_request_generation;
     // Skip sending the request if the entity ID is empty.
     if (request->entity_id.empty() ||
-    xQueueSend(rest_request_queue, &request, 0) != pdTRUE) {
+        xQueueSend(rest_request_queue, &request, 0) != pdTRUE) {
       delete request;
+    } else {
+      ++rest_requests_in_flight;
     }
   }
 }
@@ -2432,6 +2478,9 @@ void process_one_gallery_slide() {
   }
   if (now < g_next_gallery_us) return;
   for (auto &binding : g_gallery_bindings) {
+    if (folder_frame_phase == FolderFramePhase::WAITING_FOR_DATA &&
+        binding.source != 2 && !binding.has_image && binding.next_due_us > now + 10000000)
+      binding.next_due_us = now + 10000000;
     if (now < binding.next_due_us) continue;
     binding.next_due_us = now + binding.interval_us;
     // One decode per loop pass, with a short global gap so several gallery
@@ -2767,6 +2816,8 @@ void TilesLvglRenderer::apply_ha_entity_state(const JsonDocument &state) {
   }
   ESP_LOGD(TAG, "Applying Home Assistant state for %s", entity_id);
   const std::string id(entity_id);
+  if (folder_frame_phase == FolderFramePhase::WAITING_FOR_DATA)
+    initial_pending_entities.erase(id);
   const std::string value = state["state"] | "";
   g_known_ha_entities.insert(id);
   const JsonObjectConst attributes = state["attributes"].as<JsonObjectConst>();
@@ -2949,12 +3000,14 @@ void TilesLvglRenderer::apply_ha_entity_state(const JsonDocument &state) {
     std::string subtitle = artist;
     if (!artist.empty() && !album.empty()) subtitle += " - ";
     subtitle += album;
-    apply_ha_media_state(id, value, media_title, subtitle, icon,
-                         entity_picture,
-                         attributes["volume_level"] | -1.0f,
-                         attributes["is_volume_muted"] | false,
-                         attributes["media_position"] | -1.0f,
-                         attributes["media_duration"] | -1.0f);
+    const bool artwork_ready = apply_ha_media_state(
+        id, value, media_title, subtitle, icon, entity_picture,
+        attributes["volume_level"] | -1.0f,
+        attributes["is_volume_muted"] | false,
+        attributes["media_position"] | -1.0f,
+        attributes["media_duration"] | -1.0f);
+    if (!artwork_ready && folder_frame_phase == FolderFramePhase::WAITING_FOR_DATA)
+      initial_pending_entities.insert(id);
     return;
   }
 
@@ -3457,7 +3510,7 @@ static std::string format_media_time(float seconds) {
   return text;
 }
 
-void TilesLvglRenderer::apply_ha_media_state(
+bool TilesLvglRenderer::apply_ha_media_state(
     const std::string &entity_id, const std::string &state,
     const std::string &title, const std::string &subtitle,
     const std::string &icon, const std::string &entity_picture,
@@ -3467,13 +3520,14 @@ void TilesLvglRenderer::apply_ha_media_state(
   {
     MutexGuard lock(widget_registry_mutex());
     const auto it = g_sensor_widget_bindings.find(entity_id);
-    if (it == g_sensor_widget_bindings.end()) return;
+    if (it == g_sensor_widget_bindings.end()) return true;
     bindings = it->second;
   }
   std::string normalized = state;
   std::transform(normalized.begin(), normalized.end(), normalized.begin(),
                  [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
   const bool playing = normalized == "playing";
+  bool artwork_ready = true;
   ESP_LOGD(TAG, "Media state update for %s: state=%s title_length=%u "
                 "subtitle_length=%u entity_picture_length=%u",
            entity_id.c_str(), state.c_str(),
@@ -3511,6 +3565,7 @@ void TilesLvglRenderer::apply_ha_media_state(
     if (binding.media_artwork) {
       const bool artwork_loaded =
           update_media_artwork(binding.media_artwork, entity_picture);
+      if (!entity_picture.empty() && !artwork_loaded) artwork_ready = false;
       if (artwork_loaded) {
         if (binding.media_icon) lv_obj_add_flag(binding.media_icon, LV_OBJ_FLAG_HIDDEN);
         ESP_LOGD(TAG, "Media artwork displayed for %s; hiding fallback icon",
@@ -3520,6 +3575,7 @@ void TilesLvglRenderer::apply_ha_media_state(
         ESP_LOGD(TAG, "Media artwork absent for %s; showing fallback icon",
                  entity_id.c_str());
       }
+      return artwork_ready;
     }
     if (binding.media_volume_slider && volume_level >= 0.0f) {
       const int volume_percent = std::max(
@@ -4857,6 +4913,10 @@ void TilesLvglRenderer::setup() {
 
 void TilesLvglRenderer::refresh_folder(int folder_id) {
   if (folder_id < 0 || folder_id > 9) return;
+#ifdef USE_ESP32_VARIANT_ESP32P4
+  folder_frame_phase = FolderFramePhase::WAITING_FOR_DATA;
+  folder_wait_log_us = esp_timer_get_time() + 10000000;
+#endif
   const int64_t refresh_start_us = esp_timer_get_time();
   ha_ws_client_unsubscribe_events();
   ESP_LOGI(TAG, "Refreshing folder %d", folder_id);
@@ -4908,6 +4968,28 @@ void TilesLvglRenderer::refresh_folder(int folder_id) {
   ha_ws_client_subscribe_events();
 }
 
+static bool folder_initial_content_ready() {
+  if (!initial_pending_entities.empty() || rest_requests_in_flight != 0 ||
+      next_rest_entity < pending_rest_entities.size() || !energy_initial_values_ready())
+    return false;
+  {
+    MutexGuard lock(widget_registry_mutex());
+    for (const auto &entry : g_sensor_widget_bindings)
+      for (const auto &binding : entry.second)
+        if (binding.camera_image != nullptr &&
+            media_artwork_cache.find(binding.camera_image) == media_artwork_cache.end())
+          return false;
+  }
+  for (const auto &binding : g_gallery_bindings) {
+    if ((binding.source == 1 && binding.entity_id.empty()) ||
+        (binding.source == 2 && binding.media_folder.empty()))
+      continue;
+    if (!binding.has_image || media_artwork_cache.find(binding.image) == media_artwork_cache.end())
+      return false;
+  }
+  return true;
+}
+
 void TilesLvglRenderer::request_refresh_folder(int folder_id) {
   if (folder_id < 0 || folder_id > 9) return;
   pending_refresh_mask_.fetch_or(static_cast<uint16_t>(1U << folder_id),
@@ -4934,6 +5016,17 @@ void TilesLvglRenderer::process_pending_refreshes() {
   ha_ws_client_loop();
   process_one_ha_camera_frame();
   process_one_gallery_slide();
+  if (folder_frame_phase == FolderFramePhase::WAITING_FOR_DATA && folder_initial_content_ready()) {
+    folder_frame_phase = FolderFramePhase::WAITING_FOR_DRAW;
+    lv_obj_invalidate(folder_container_);
+  } else if (folder_frame_phase == FolderFramePhase::WAITING_FOR_DATA &&
+             esp_timer_get_time() >= folder_wait_log_us) {
+    ESP_LOGW(TAG, "Waiting for initial folder content (states=%u, REST requests=%u, energy=%s)",
+             static_cast<unsigned>(initial_pending_entities.size()),
+             static_cast<unsigned>(rest_requests_in_flight),
+             energy_initial_values_ready() ? "ready" : "pending");
+    folder_wait_log_us = esp_timer_get_time() + 30000000;
+  }
 }
 
 void TilesLvglRenderer::refresh_all() {

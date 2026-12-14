@@ -165,6 +165,13 @@ void settings_click_cb(lv_event_t *event) {
              hatilvgl_is_api_connected() ? lv_color_make(0x50, 0xD8, 0x88)
                                          : lv_color_make(0xE8, 0x70, 0x70));
 
+  lv_disp_t *display = lv_disp_get_default();
+  char resolution_text[40];
+  std::snprintf(resolution_text, sizeof(resolution_text), "Screen: %d x %d",
+                lv_disp_get_hor_res(display), lv_disp_get_ver_res(display));
+  make_label(overlay, resolution_text, 72, ui_font_for_size(13),
+             lv_color_white());
+
   const size_t internal_total =
       heap_caps_get_total_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   const size_t internal_free =
@@ -185,37 +192,37 @@ void settings_click_cb(lv_event_t *event) {
   };
   format_memory(memory_text, sizeof(memory_text), "Internal RAM",
                 internal_total, internal_free);
-  make_label(overlay, memory_text, 84, ui_font_for_size(13), lv_color_white());
+  make_label(overlay, memory_text, 104, ui_font_for_size(13), lv_color_white());
   format_memory(memory_text, sizeof(memory_text), "PSRAM",
                 psram_total, psram_free);
-  make_label(overlay, memory_text, 108, ui_font_for_size(13),
+  make_label(overlay, memory_text, 128, ui_font_for_size(13),
              lv_color_make(0x80, 0xD8, 0xFF));
 
   auto *wifi_labels = new WifiInfoLabels();
-  wifi_labels->status = make_label(overlay, "WiFi: ...", 140, ui_font_for_size(13),
+  wifi_labels->status = make_label(overlay, "WiFi: ...", 160, ui_font_for_size(13),
                                    lv_color_white());
-  wifi_labels->signal = make_label(overlay, "", 164, ui_font_for_size(13),
+  wifi_labels->signal = make_label(overlay, "", 184, ui_font_for_size(13),
                                    lv_color_white());
-  wifi_labels->address = make_label(overlay, "", 188, ui_font_for_size(13),
+  wifi_labels->address = make_label(overlay, "", 208, ui_font_for_size(13),
                                     lv_color_make(0xB0, 0xB0, 0xB0));
   update_wifi_info(wifi_labels);
   wifi_labels->timer = lv_timer_create(wifi_info_timer_cb, WIFI_REFRESH_MS, wifi_labels);
   lv_obj_add_event_cb(overlay, wifi_info_delete_cb, LV_EVENT_DELETE, wifi_labels);
 
-  make_label(overlay, "Brightness", 228, ui_font_for_size(14), lv_color_white());
+  make_label(overlay, "Brightness", 248, ui_font_for_size(14), lv_color_white());
   lv_obj_t *brightness = lv_slider_create(overlay);
   lv_obj_set_width(brightness, lv_pct(82));
-  lv_obj_align(brightness, LV_ALIGN_TOP_MID, 0, 254);
+  lv_obj_align(brightness, LV_ALIGN_TOP_MID, 0, 274);
   lv_slider_set_range(brightness, 1, 100);
   lv_slider_set_value(brightness, 100, LV_ANIM_OFF);
   lv_obj_add_event_cb(brightness, settings_slider_cb, LV_EVENT_RELEASED,
                       reinterpret_cast<void *>(static_cast<intptr_t>(1)));
 
-  make_label(overlay, "Screen timeout (seconds)", 302, ui_font_for_size(14),
+  make_label(overlay, "Screen timeout (seconds)", 322, ui_font_for_size(14),
              lv_color_white());
   lv_obj_t *timeout = lv_slider_create(overlay);
   lv_obj_set_width(timeout, lv_pct(82));
-  lv_obj_align(timeout, LV_ALIGN_TOP_MID, 0, 328);
+  lv_obj_align(timeout, LV_ALIGN_TOP_MID, 0, 348);
   lv_slider_set_range(timeout, 5, 600);
   lv_slider_set_value(timeout, 60, LV_ANIM_OFF);
   lv_obj_add_event_cb(timeout, settings_slider_cb, LV_EVENT_RELEASED,
@@ -247,12 +254,28 @@ void tile_widget_build_settings(lv_obj_t *parent, const TileData &tile) {
   const lv_color_t accent = lv_color_make(0x26, 0xA6, 0x9A);
   const char *title = tile.title.empty() ? "Settings" : tile.title.c_str();
 
-  lv_obj_t *battery_icon = lv_label_create(parent);
+  // Column keeps the percentage centred under the icon as its width changes.
+  lv_obj_t *battery_box = lv_obj_create(parent);
+  lv_obj_remove_style_all(battery_box);
+  lv_obj_set_size(battery_box, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+  lv_obj_set_flex_flow(battery_box, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_flex_align(battery_box, LV_FLEX_ALIGN_START,
+                        LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  lv_obj_remove_flag(battery_box, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_remove_flag(battery_box, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_align(battery_box, LV_ALIGN_TOP_RIGHT, -6, 4);
+
+  lv_obj_t *battery_icon = lv_label_create(battery_box);
   lv_label_set_text(battery_icon, getMdiChar("battery-outline").c_str());
   lv_obj_set_style_text_color(battery_icon, lv_color_white(), 0);
   lv_obj_set_style_text_font(battery_icon, FONT_MDI_ICONS, 0);
-  lv_obj_align(battery_icon, LV_ALIGN_TOP_RIGHT, -6, 4);
   hatilvgl_register_battery_icon(battery_icon);
+
+  lv_obj_t *battery = lv_label_create(battery_box);
+  lv_label_set_text(battery, "--%");
+  lv_obj_set_style_text_font(battery, ui_font_for_size(13), 0);
+  lv_obj_set_style_text_color(battery, white, 0);
+  hatilvgl_register_battery_label(battery);
 
   lv_obj_t *title_label = lv_label_create(parent);
   lv_label_set_text(title_label, title);
@@ -262,11 +285,6 @@ void tile_widget_build_settings(lv_obj_t *parent, const TileData &tile) {
   lv_obj_set_style_text_font(title_label, ui_font_for_size(16), 0);
   lv_obj_set_style_text_align(title_label, LV_TEXT_ALIGN_CENTER, 0);
   lv_obj_align(title_label, LV_ALIGN_CENTER, 0, 18);
-
-  lv_obj_t *battery = make_label(parent, "--%", 0,
-                                 ui_font_for_size(13), white);
-  lv_obj_align(battery, LV_ALIGN_TOP_RIGHT, 6, 12);
-  hatilvgl_register_battery_label(battery);
 
   lv_obj_add_flag(parent, LV_OBJ_FLAG_CLICKABLE);
   lv_obj_add_event_cb(parent, settings_click_cb, LV_EVENT_CLICKED, nullptr);

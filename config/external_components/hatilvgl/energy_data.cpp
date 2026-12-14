@@ -71,6 +71,7 @@ struct EnergyWidgetBinding {
 std::unordered_map<std::string, EnergyRecord> g_records;
 std::unordered_map<std::string, std::vector<EnergyWidgetBinding>> g_widgets;
 std::vector<std::string> g_visible_ids;
+bool g_initial_values_ready = true;
 PendingRequest g_pending;
 bool g_preferences_ready = false;
 bool g_metadata_requested = false;
@@ -607,7 +608,12 @@ void energy_set_visible_statistics(
     snapshot.statistic_id = id;
     if (snapshot.name.empty()) snapshot.name = humanize_id(id);
   }
+  g_initial_values_ready = g_visible_ids.empty();
   g_force_refresh = true;
+}
+
+bool energy_initial_values_ready() {
+  return g_initial_values_ready;
 }
 
 void energy_on_websocket_reconnected() {
@@ -718,6 +724,15 @@ void energy_handle_ws_message(const JsonDocument &doc) {
       break;
   }
   update_all_widgets();
+  if (kind == RequestKind::DAY && !g_initial_values_ready) {
+    SnapshotLock lock;
+    g_initial_values_ready = std::all_of(
+        g_visible_ids.begin(), g_visible_ids.end(), [](const std::string &id) {
+          const auto it = g_records.find(id);
+          return it != g_records.end() && it->second.snapshot.configured &&
+                 !it->second.snapshot.error && it->second.snapshot.today_total_valid;
+        });
+  }
 }
 
 void energy_register_widget(const std::string &statistic_id,

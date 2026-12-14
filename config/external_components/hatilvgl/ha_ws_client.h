@@ -59,6 +59,7 @@ uint32_t ha_ws_client_send_request(const std::string &json_fields,
 void ha_ws_client_release_request(uint32_t request_id);
 bool ha_ws_client_is_authenticated();
 bool ha_ws_client_is_running();
+bool ha_ws_client_has_pending_updates();
 
 // Discards state updates queued for widgets from a previous tile tree.
 void ha_ws_client_discard_pending_states();

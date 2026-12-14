@@ -37,6 +37,7 @@ struct EnergySnapshot {
 };
 
 void energy_set_visible_statistics(const std::vector<std::string> &statistic_ids);
+bool energy_initial_values_ready();
 void energy_service();
 void energy_handle_ws_message(const JsonDocument &doc);
 void energy_on_websocket_reconnected();

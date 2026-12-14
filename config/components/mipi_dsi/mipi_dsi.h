@@ -35,6 +35,8 @@ const uint8_t MADCTL_MV = 0x20;     // row/column swap
 const uint8_t MADCTL_XFLIP = 0x02;  // Mirror the display horizontally
 const uint8_t MADCTL_YFLIP = 0x01;  // Mirror the display vertically
 
+struct FrameSync;
+
 class MipiDsi final : public display::Display {
  public:
   MipiDsi(size_t width, size_t height, display::ColorBitness color_depth, uint8_t pixel_mode)
@@ -65,6 +67,8 @@ class MipiDsi final : public display::Display {
   void update() override;
 
   void setup() override;
+
+  void loop() override;
 
   void begin_frame();
   void end_frame();
@@ -107,11 +111,16 @@ class MipiDsi final : public display::Display {
   esp_lcd_panel_handle_t handle_{};
   esp_lcd_dsi_bus_handle_t bus_handle_{};
   esp_lcd_panel_io_handle_t io_handle_{};
-  SemaphoreHandle_t refresh_ready_{};
+  FrameSync *frame_sync_{nullptr};
   uint8_t *framebuffers_[2]{};
   uint8_t front_buffer_index_{0};
   bool frame_in_progress_{false};
   bool frame_dirty_{false};
+  bool vsync_armed_{false};
+  uint32_t vsync_wait_started_{0};
+#ifdef USE_HATILVGL
+  uint32_t vsync_network_generation_{0};
+#endif
   uint8_t *buffer_{nullptr};
   uint16_t x_low_{1};
   uint16_t y_low_{1};

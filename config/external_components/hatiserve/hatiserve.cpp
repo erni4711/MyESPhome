@@ -286,7 +286,7 @@ void HATiServe::handleRequest(AsyncWebServerRequest *request) {
       return;
     }
     ESP_LOGI(TAG, "Created folder %s", path.c_str());
-    request->send(201, "text/plain", "Created");
+    request->redirect(url);
     return;
   }
   if (request->method() == HTTP_POST && request->hasParam("rename")) {
@@ -635,12 +635,17 @@ void HATiServe::serve_root(AsyncWebServerRequest *request, const std::string &ur
         "border-radius:7px;padding:9px}button{border:0;border-radius:7px;padding:9px 12px;"
         "background:var(--accent);color:#07120f;font-weight:600;cursor:pointer}"
         "button.secondary{background:#304257;color:var(--text)}button.danger{background:var(--danger)}"
-        ".entry{display:grid;grid-template-columns:42px minmax(0,1fr) 110px 180px;"
+        ".entry{display:grid;grid-template-columns:22px 32px minmax(0,1fr) 110px 180px;"
         "gap:12px;align-items:center;padding:11px 14px;margin:8px 0}.icon{font-size:23px}"
+        ".select{display:flex;align-items:center;justify-content:center}"
+        ".select input{width:18px;height:18px;margin:0;padding:0}"
+        ".entry.head{background:transparent;border:0;padding:0 15px;margin:0;color:var(--muted);"
+        "font-size:12px;text-transform:uppercase;letter-spacing:.08em}.head .actions{justify-content:flex-start}"
         ".name{color:var(--text);text-decoration:none;font-weight:600;overflow-wrap:anywhere}"
         ".kind,.size{color:var(--muted);font-size:13px}.actions{display:flex;gap:6px;justify-content:flex-end}"
         ".actions button{padding:6px 8px;font-size:12px}@media(max-width:700px){"
-        ".entry{grid-template-columns:34px minmax(0,1fr);}.kind,.size{grid-column:2}.actions{grid-column:2;justify-content:flex-start}}"
+        ".entry{grid-template-columns:22px 28px minmax(0,1fr);}.kind,.size{grid-column:3}.actions{grid-column:3;justify-content:flex-start}"
+        ".head .kind,.head .actions{display:none}}"
         "</style></head><body><main><h1>Filesystem browser</h1><div class=\"path\">");
     response->print(escaped_url.c_str());
     response->print("</div><section class=\"cards\">");
@@ -663,15 +668,18 @@ void HATiServe::serve_root(AsyncWebServerRequest *request, const std::string &ur
                      "<form method=\"post\" action=\"%s\">"
                      "<input name=\"mkdir\" placeholder=\"New folder\" required>"
                      "<button class=\"secondary\">Create folder</button></form>"
-                     "<label><input id=\"select-all\" type=\"checkbox\" onchange=\"selectAll(this.checked)\"> Select all</label>"
                      "<button type=\"button\" class=\"secondary\" onclick=\"downloadSelected()\">Download selected (ZIP)</button>"
                      "<button type=\"button\" class=\"danger\" onclick=\"deleteSelected()\">Delete selected</button>"
-                     "<span id=\"operation-status\" role=\"status\"></span></section><section>",
+                     "<span id=\"operation-status\" role=\"status\"></span></section><section>"
+                     "<div class=\"entry head\"><div class=\"select\">"
+                     "<input id=\"select-all\" type=\"checkbox\" title=\"Select all\" aria-label=\"Select all\" "
+                     "onchange=\"selectAll(this.checked)\"></div><div></div><div>Name</div>"
+                     "<div class=\"kind\">Type</div><div class=\"actions\">Size</div></div>",
                      escaped_url.c_str(), escaped_url.c_str());
     if (!relative.empty()) {
       const auto slash = relative.find_last_of('/');
       const std::string parent = slash == std::string::npos ? "" : relative.substr(0, slash);
-      response->printf("<div class=\"entry\"><div class=\"icon\">&lt;-</div><a class=\"name\" href=\"%s%s\">Parent folder</a>"
+      response->printf("<div class=\"entry\"><div></div><div class=\"icon\">&lt;-</div><a class=\"name\" href=\"%s%s\">Parent folder</a>"
                        "<div class=\"kind\">Directory</div><div class=\"size\">..</div></div>",
                        html_escape(url_encode_path(url_prefix)).c_str(),
                        parent.empty() ? "/" : html_escape(url_encode_path("/" + parent)).c_str());
@@ -689,8 +697,9 @@ void HATiServe::serve_root(AsyncWebServerRequest *request, const std::string &ur
       const std::string size = is_directory || !exists
                                    ? "--"
                                    : format_bytes(static_cast<uint64_t>(entry_info.st_size));
-      response->printf("<div class=\"entry\"><div class=\"icon\">"
-                       "<input type=\"checkbox\" class=\"selection\" data-name=\"%s\" data-url=\"%s\" data-file=\"%s\">%s</div>"
+      response->printf("<div class=\"entry\"><div class=\"select\">"
+                       "<input type=\"checkbox\" class=\"selection\" data-name=\"%s\" data-url=\"%s\" data-file=\"%s\"></div>"
+                       "<div class=\"icon\">%s</div>"
                        "<a class=\"name\" href=\"%s\">%s%s</a><div class=\"kind\">%s</div>"
                        "<div class=\"actions\"><span class=\"size\">%s</span>"
                        "<button class=\"secondary\" data-url=\"%s\" onclick=\"renameEntry(this.dataset.url);return false\">Rename</button>"

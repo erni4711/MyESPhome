@@ -64,6 +64,8 @@ extern bool hourly_weather_valid[48];
 
 void add_ha_entities_on_folder(std::vector<std::string> &entities, int folder_id);
 void schedule_ha_entity_states_rest_for_folder(int folder_id);
+bool hatilvgl_folder_frame_blocked();
+void hatilvgl_folder_frame_rendered();
 void set_home_assistant_credentials(const std::string &url, const std::string &token);
 bool toggle_home_assistant_entity(const char *entity_id, bool turn_on);
 bool set_home_assistant_climate_temperature(const char *entity_id, float temperature);
@@ -271,7 +273,7 @@ class TilesLvglRenderer {
                               bool available = true);
   void apply_ha_climate_battery_state(const std::string &entity_id,
                                       const std::string &state);
-  void apply_ha_media_state(const std::string &entity_id,
+  bool apply_ha_media_state(const std::string &entity_id,
                             const std::string &state,
                             const std::string &title,
                             const std::string &subtitle,

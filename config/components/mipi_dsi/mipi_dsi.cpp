@@ -2,18 +2,72 @@
 #include <utility>
 #include <cstring>
 #include "esp_cache.h"
+#include "esp_heap_caps.h"
 #include "mipi_dsi.h"
 #include "esphome/core/helpers.h"
+#ifdef USE_HATILVGL
+#include "esp_netif.h"
+#include "esp_timer.h"
+#include "esphome/components/hatilvgl/ha_ws_client.h"
+#include "esphome/components/hatilvgl/tiles_lvgl.h"
+
+static constexpr int64_t NETWORK_QUIET_US = 5000;
+static portMUX_TYPE network_rx_lock = portMUX_INITIALIZER_UNLOCKED;
+static int64_t network_rx_last_us = -NETWORK_QUIET_US;
+static uint32_t network_rx_generation = 0;
+static uint32_t network_rx_active = 0;
+
+static void network_rx_update_(bool start) {
+  portENTER_CRITICAL(&network_rx_lock);
+  if (start) {
+    ++network_rx_active;
+    ++network_rx_generation;
+  } else {
+    --network_rx_active;
+  }
+  network_rx_last_us = esp_timer_get_time();
+  portEXIT_CRITICAL(&network_rx_lock);
+}
+
+static bool network_rx_idle_(uint32_t &generation) {
+  portENTER_CRITICAL(&network_rx_lock);
+  generation = network_rx_generation;
+  const bool idle = network_rx_active == 0 && esp_timer_get_time() - network_rx_last_us >= NETWORK_QUIET_US;
+  portEXIT_CRITICAL(&network_rx_lock);
+  return idle;
+}
+
+extern "C" esp_err_t __real_esp_netif_receive(esp_netif_t *netif, void *buffer, size_t len, void *eb);
+
+extern "C" esp_err_t __wrap_esp_netif_receive(esp_netif_t *netif, void *buffer, size_t len, void *eb) {
+  network_rx_update_(true);
+  const esp_err_t result = __real_esp_netif_receive(netif, buffer, len, eb);
+  network_rx_update_(false);
+  return result;
+}
+#endif
 
 namespace esphome::mipi_dsi {
 
 // Maximum bytes to log for init commands (truncated if larger)
 static constexpr size_t MIPI_DSI_MAX_CMD_LOG_BYTES = 64;
 
+struct FrameSync {
+  SemaphoreHandle_t refresh_ready;
+  SemaphoreHandle_t vsync_ready;
+};
+
 static bool IRAM_ATTR notify_refresh_ready(esp_lcd_panel_handle_t panel, esp_lcd_dpi_panel_event_data_t *edata, void *user_ctx) {
-  SemaphoreHandle_t sem = static_cast<SemaphoreHandle_t>(user_ctx);
+  auto *sync = static_cast<FrameSync *>(user_ctx);
   BaseType_t need_yield = pdFALSE;
-  xSemaphoreGiveFromISR(sem, &need_yield);
+  xSemaphoreGiveFromISR(sync->refresh_ready, &need_yield);
+  return (need_yield == pdTRUE);
+}
+
+static bool IRAM_ATTR notify_vsync(esp_lcd_panel_handle_t panel, esp_lcd_dpi_panel_event_data_t *edata, void *user_ctx) {
+  auto *sync = static_cast<FrameSync *>(user_ctx);
+  BaseType_t need_yield = pdFALSE;
+  xSemaphoreGiveFromISR(sync->vsync_ready, &need_yield);
   return (need_yield == pdTRUE);
 }
 
@@ -173,17 +227,32 @@ void MipiDsi::setup() {
         delay(10);
     }
   }
-  this->refresh_ready_ = xSemaphoreCreateBinary();
-  if (this->refresh_ready_ == nullptr) {
-    this->smark_failed(LOG_STR("Failed to allocate refresh semaphore"), ESP_ERR_NO_MEM);
+  this->frame_sync_ = static_cast<FrameSync *>(heap_caps_calloc(1, sizeof(FrameSync), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+  if (this->frame_sync_ == nullptr) {
+    this->smark_failed(LOG_STR("Failed to allocate frame sync context"), ESP_ERR_NO_MEM);
+    return;
+  }
+  this->frame_sync_->refresh_ready = xSemaphoreCreateBinary();
+  this->frame_sync_->vsync_ready = xSemaphoreCreateBinary();
+  if (this->frame_sync_->refresh_ready == nullptr || this->frame_sync_->vsync_ready == nullptr) {
+    if (this->frame_sync_->refresh_ready != nullptr) vSemaphoreDelete(this->frame_sync_->refresh_ready);
+    if (this->frame_sync_->vsync_ready != nullptr) vSemaphoreDelete(this->frame_sync_->vsync_ready);
+    heap_caps_free(this->frame_sync_);
+    this->frame_sync_ = nullptr;
+    this->smark_failed(LOG_STR("Failed to allocate frame sync semaphores"), ESP_ERR_NO_MEM);
     return;
   }
   esp_lcd_dpi_panel_event_callbacks_t cbs = {
       .on_frame_buf_complete = notify_refresh_ready,
+      .on_vsync = notify_vsync,
   };
 
-  err = (esp_lcd_dpi_panel_register_event_callbacks(this->handle_, &cbs, this->refresh_ready_));
+  err = (esp_lcd_dpi_panel_register_event_callbacks(this->handle_, &cbs, this->frame_sync_));
   if (err != ESP_OK) {
+    vSemaphoreDelete(this->frame_sync_->refresh_ready);
+    vSemaphoreDelete(this->frame_sync_->vsync_ready);
+    heap_caps_free(this->frame_sync_);
+    this->frame_sync_ = nullptr;
     this->smark_failed(LOG_STR("Failed to register callbacks"), err);
     return;
   }
@@ -222,16 +291,53 @@ void MipiDsi::update() {
   this->y_high_ = 0;
 }
 
+void MipiDsi::loop() {
+  if (!this->frame_in_progress_ && this->frame_dirty_)
+    this->end_frame();
+}
+
 void MipiDsi::begin_frame() {
   if (this->is_failed())
     return;
+  this->vsync_armed_ = false;
   this->frame_in_progress_ = true;
 }
 
 void MipiDsi::end_frame() {
+#ifdef USE_HATILVGL
+  if (this->frame_in_progress_)
+    web_admin_local::hatilvgl_folder_frame_rendered();
+#endif
   this->frame_in_progress_ = false;
   if (this->is_failed() || !this->frame_dirty_)
     return;
+
+#ifdef USE_HATILVGL
+  uint32_t network_generation;
+  if (web_admin_local::hatilvgl_folder_frame_blocked() ||
+      web_admin_local::ha_ws_client_has_pending_updates() || !network_rx_idle_(network_generation)) {
+    this->vsync_armed_ = false;
+    return;
+  }
+  if (this->vsync_armed_ && this->vsync_network_generation_ != network_generation)
+    this->vsync_armed_ = false;
+#endif
+
+  if (!this->vsync_armed_) {
+    xSemaphoreTake(this->frame_sync_->vsync_ready, 0);
+    this->vsync_wait_started_ = millis();
+#ifdef USE_HATILVGL
+    this->vsync_network_generation_ = network_generation;
+#endif
+    this->vsync_armed_ = true;
+    return;
+  }
+  if (xSemaphoreTake(this->frame_sync_->vsync_ready, 0) != pdTRUE) {
+    if (millis() - this->vsync_wait_started_ >= 1000)
+      this->smark_failed(LOG_STR("Framebuffer VSYNC timed out"), ESP_ERR_TIMEOUT);
+    return;
+  }
+  this->vsync_armed_ = false;
 
   auto *back_buffer = this->framebuffers_[this->front_buffer_index_ ^ 1];
   const size_t frame_bytes = this->width_ * this->height_ * (3 - this->color_depth_);
@@ -241,6 +347,12 @@ void MipiDsi::end_frame() {
     this->smark_failed(LOG_STR("Framebuffer cache writeback failed"), err);
     return;
   }
+#ifdef USE_HATILVGL
+  if (web_admin_local::hatilvgl_folder_frame_blocked() ||
+      web_admin_local::ha_ws_client_has_pending_updates() || !network_rx_idle_(network_generation) ||
+      this->vsync_network_generation_ != network_generation)
+    return;
+#endif
   err = esp_lcd_panel_draw_bitmap(this->handle_, 0, 0, this->width_, this->height_, back_buffer);
   if (err != ESP_OK) {
     this->smark_failed(LOG_STR("Framebuffer swap failed"), err);
@@ -249,9 +361,9 @@ void MipiDsi::end_frame() {
 
   // Ignore earlier boundaries. Two subsequent frame ends also cover an ISR
   // already in flight on the other core when the swap was submitted.
-  xSemaphoreTake(this->refresh_ready_, 0);
+  xSemaphoreTake(this->frame_sync_->refresh_ready, 0);
   for (int i = 0; i < 2; i++) {
-    if (xSemaphoreTake(this->refresh_ready_, pdMS_TO_TICKS(1000)) != pdTRUE) {
+    if (xSemaphoreTake(this->frame_sync_->refresh_ready, pdMS_TO_TICKS(1000)) != pdTRUE) {
       this->smark_failed(LOG_STR("Framebuffer swap refresh timed out"), ESP_ERR_TIMEOUT);
       return;
     }
