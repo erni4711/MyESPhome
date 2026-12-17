@@ -38,6 +38,7 @@ CONFIG_SCHEMA = cv.Schema(
 
 
 async def to_code(config):
+    cg.add_define("USE_HATILVGL")
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)
     cg.add(var.set_home_assistant_url(config[CONF_HOME_ASSISTANT_URL]))

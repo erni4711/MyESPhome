@@ -850,6 +850,12 @@ bool ha_ws_client_is_running() {
   return g_started.load() && g_client != nullptr;
 }
 
+bool ha_ws_client_has_pending_updates() {
+  if (!g_started.load()) return false;
+  QueueHandle_t queue = update_queue();
+  return queue == nullptr || uxQueueMessagesWaiting(queue) > 0;
+}
+
 // void ha_ws_setuo()
 // {
 //   esphome::ESPPreferenceObject credentials_pref_;
@@ -880,6 +886,7 @@ void ha_ws_client_start() {
   }
 
   if (!allocate_queue_items()) return;
+  if (update_queue() == nullptr) return;
 
   // Keep the receive buffer in PSRAM for the lifetime of the websocket
   // client. clear() retains this capacity between websocket messages.

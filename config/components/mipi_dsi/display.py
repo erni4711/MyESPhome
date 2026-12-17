@@ -52,6 +52,7 @@ from esphome.const import (
     CONF_TRANSFORM,
     CONF_WIDTH,
 )
+from esphome.core import CORE
 from esphome.final_validate import full_config
 
 from . import mipi_dsi_ns, models
@@ -191,6 +192,9 @@ FINAL_VALIDATE_SCHEMA = _final_validate
 
 
 async def to_code(config):
+    if "hatilvgl" in CORE.config:
+        cg.add_build_flag("-Wl,--wrap=esp_netif_receive")
+        cg.add_build_flag("-Wl,--undefined=__wrap_esp_netif_receive")
     model = MODELS[config[CONF_MODEL].upper()]
     color_depth = COLOR_DEPTHS[get_color_depth(config)]
     pixel_mode = int(config[CONF_PIXEL_MODE].removesuffix("bit"))

@@ -291,6 +291,20 @@ To switch pages before capturing, use the **LVGL Page** select entity in Home As
 
 ### P4 sample2 (HATi) screenshots
 
+On P4 MIPI DSI displays, HATi waits for its Home Assistant WebSocket update
+queue to be empty and for 5 ms without incoming network-interface frames before
+waiting for a fresh VSYNC callback. It checks both conditions again before
+submitting a framebuffer. This observes frames delivered to ESP-IDF's network
+interfaces, including non-Home-Assistant traffic, but cannot detect frames still
+in the Wi-Fi coprocessor or prevent a packet arriving immediately after a check.
+ESP-IDF switches the DMA framebuffer at a later frame boundary; older P4 revisions
+provide a frame-completion callback in place of hardware VSYNC. Continuous traffic
+or queued updates can delay the display, including touch feedback.
+After a folder change, the previous framebuffer remains visible until initial
+entity states, energy values, camera frames and configured gallery images have
+loaded and the replacement folder has been redrawn. There is no timeout: missing
+or unavailable configured content can keep the previous framebuffer visible.
+
 #### HATi page
 ![P4 HATi](images/p4-10.1-hati.png)
 

@@ -473,7 +473,7 @@ ota:
       #- switch.turn_on: restart_esp
       
 logger:
-  level: WARN
+  level: INFO
   hardware_uart: UART0
   baud_rate: 115200
 
