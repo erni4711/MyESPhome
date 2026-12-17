@@ -76,10 +76,12 @@ typedef struct ct_data_s {
     } dl;
 } FAR ct_data;
 
+#ifndef __cplusplus
 #define Freq fc.freq
 #define Code fc.code
 #define Dad  dl.dad
 #define Len  dl.len
+#endif
 
 typedef struct static_tree_desc_s  static_tree_desc;
 
